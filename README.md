@@ -9,6 +9,8 @@ against the strategy (0 means exactly GTO).
 
 ## Web app
 
+Live at https://davglan98.github.io/GTO-tool/ (rebuilt on every push to main).
+
 The solver compiled to WebAssembly, with a browser interface: pick a board,
 set ranges (presets or paint a 13x13 grid), choose bet sizes, solve, then
 click through the strategy. Everything runs in the browser; no server.
