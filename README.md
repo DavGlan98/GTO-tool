@@ -11,9 +11,11 @@ against the strategy (0 means exactly GTO).
 
 Live at https://davglan98.github.io/GTO-tool/ (rebuilt on every push to main).
 
-The solver compiled to WebAssembly, with a browser interface: pick a board,
-set ranges (presets or paint a 13x13 grid), choose bet sizes, solve, then
-click through the strategy. The Trainer tab deals you hands against the solution and
+The solver compiled to WebAssembly, with a browser interface. The Library
+tab opens flops solved ahead of time (BTN open vs BB call) at once; pick a
+turn card and that turn is solved in the browser in seconds. Or set up a
+custom spot: pick a board, set ranges (presets or paint a 13x13 grid), choose
+bet sizes, solve, then click through the strategy. The Trainer tab deals you hands against the solution and
 grades each decision by the EV it gives up. Everything runs in the browser; no server.
 
     cd web
@@ -45,6 +47,22 @@ On Windows with Smart App Control on, a freshly built test binary is
 sometimes blocked (os error 4551). Running `cargo test` without
 `--release` builds a different binary, which usually gets through.
 
+## The library
+
+`library/spots.txt` lists spots to solve ahead of time: groups of shared
+settings (ranges, pot, bet sizes) and their flops. `gto batch` solves each
+natively, on every core, and saves only what the flop needs (about 40 KB a
+spot, against 1.7 GB for the whole solve) in `web/public/library`:
+
+    cargo run --release -- batch                  # solve what is missing or changed
+    cargo run --release -- batch --dry-run yes    # each spot's size, solving nothing
+    cargo run --release -- batch --only btn-vs-bb-srp/Qs8d4c
+
+A flop takes about two minutes on a 12-thread machine. In the web app a
+library flop shows its strategy and trains flop decisions; picking a turn card
+solves that turn from the ranges the flop line leaves, the same way GTO Wizard
+handles turns it has not stored.
+
 ## Preflop ranges
 
 `ranges/6max-100bb.txt` holds 6-max 100bb preflop ranges, each with its
@@ -61,6 +79,7 @@ stopgap until the tool solves preflop itself.
 
 - `src/api.rs`: the text-in, JSON-out interface the web app calls
 - `src/wasm.rs`: WebAssembly entry points around `api.rs`
+- `src/library.rs`: the library's file format and the batch solver
 - `web/`: the Svelte web app; the solver runs in a Web Worker
 - `src/game.rs`: the `Game` trait that any poker variant implements
 - `src/cfr.rs`: the solver (vanilla CFR and CFR+)
@@ -95,5 +114,6 @@ per hundred iterations. The browser allows about 1 GB per solver instance
 3. River solver for no-limit hold'em (done)
 4. Turn and flop solving, with performance work (done; next speed-ups:
    suit isomorphism and bigger-range flops)
-5. Batch-solve a library of common spots
+5. Batch-solve a library of common spots (started: 20 BTN vs BB flops; next:
+   more matchups once there are preflop ranges for them)
 6. Trainer front end (web app with flop, turn and river solver, strategy browser and trainer)

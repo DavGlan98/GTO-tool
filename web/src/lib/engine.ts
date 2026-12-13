@@ -42,6 +42,26 @@ export interface NodeView {
   classes: ClassStrategy[];
 }
 
+/** One solved spot in the library. */
+export interface LibrarySpot {
+  board: string;
+  /** Path under the library folder. */
+  file: string;
+  bytes: number;
+  summary: { iterations: number; exploitability: number; ev: [number, number] };
+}
+
+/** Spots that share everything but the board. */
+export interface LibraryGroup {
+  id: string;
+  title: string;
+  /** The solve_start parameters, less the board. */
+  params: Record<string, string>;
+  spots: LibrarySpot[];
+}
+
+const LIBRARY = `${import.meta.env.BASE_URL}library/`;
+
 export type Grade = 'best' | 'correct' | 'inaccuracy' | 'mistake' | 'blunder';
 
 /** Where a trainer hand stands: the hero's options, or the result. */
@@ -50,7 +70,8 @@ export interface TrainerState {
   line: string[];
   actors: Actor[];
   board: string[];
-  ended: 'fold' | 'showdown' | null;
+  /** 'street' when a library hand reaches the turn, where its data ends. */
+  ended: 'fold' | 'showdown' | 'street' | null;
   pot: number;
   to_call?: number;
   actions?: string[];
@@ -150,16 +171,42 @@ export class Engine {
     });
   }
 
-  /** Solves until the target exploitability, the iteration cap, or stop(). */
+  /** The library's spots, or none if this build has no library. */
+  async libraryIndex(): Promise<LibraryGroup[]> {
+    try {
+      const reply = await fetch(`${LIBRARY}index.json`);
+      if (!reply.ok) return [];
+      return (await reply.json()).groups.filter((g: LibraryGroup) => g.spots.length > 0);
+    } catch {
+      return [];
+    }
+  }
+
+  /** Loads a library spot in place of any solve. */
+  async loadLibrary(spot: LibrarySpot): Promise<void> {
+    const url = new URL(`${LIBRARY}${spot.file}`, location.href).href;
+    const reply = await this.send({ type: 'library', url });
+    if (!reply.ok) throw new Error(reply.error);
+  }
+
+  /** The spot after `line`, which ends with a dealt card, as solve_start parameters. */
+  async subgame(line: string[]): Promise<string> {
+    return (await this.request('subgame', { line: line.join(',') })).params;
+  }
+
+  /**
+   * Solves until the target exploitability, the iteration cap, or stop().
+   * `params` is the spot, or solve_start parameter lines from `subgame`.
+   */
   async solve(
-    params: Record<string, string | number>,
+    params: Record<string, string | number> | string,
     target: number,
     maxIterations: number,
     onProgress: (p: Progress) => void,
   ): Promise<Progress> {
     this.onProgress = onProgress;
     try {
-      const reply = await this.send({ type: 'solve', start: encode('solve_start', params), target, maxIterations });
+      const reply = await this.send({ type: 'solve', start: typeof params === 'string' ? `solve_start\n${params}` : encode('solve_start', params), target, maxIterations });
       if (!reply.ok) throw new Error(reply.error);
       return reply as unknown as Progress;
     } finally {

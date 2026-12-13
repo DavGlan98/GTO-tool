@@ -401,6 +401,11 @@ pub struct PostflopSolver {
     data: Vec<NodeData>,
     iteration: u32,
     role: Role,
+    /// For a solution loaded from the library: each player's values (then
+    /// best-response values) per hand at each first deal, saved when the
+    /// whole spot was solved. With them, the first street can be measured
+    /// and its hands valued without the rest of the tree.
+    library: Option<[HashMap<usize, Vec<f32>>; 2]>,
 }
 
 /// Turns per-hand regrets into a strategy: each action in proportion to its
@@ -648,7 +653,7 @@ impl PostflopSolver {
                 _ => NodeData::default(),
             })
             .collect();
-        PostflopSolver { game, data, iteration: 0, role }
+        PostflopSolver { game, data, iteration: 0, role, library: None }
     }
 
     pub fn role(&self) -> &Role {
@@ -955,6 +960,99 @@ impl PostflopSolver {
         Ok(())
     }
 
+    // --- The library: a whole solve kept as its first street. -------------
+    //
+    // A full solve of a flop needs every turn and river, far too much to
+    // keep. The library keeps only the first street's strategy sums and the
+    // values at each first deal: enough to show and train the first street,
+    // and to start a solve of any turn from the ranges that reach it.
+
+    /// Strategy sums of the decisions before the first deal, in node order.
+    pub fn first_street_sums(&self) -> Vec<f32> {
+        self.first_street().flat_map(|i| self.data[i].strategy_sum.iter().copied()).collect()
+    }
+
+    /// Each player's values then best-response values per hand at each first
+    /// deal (in `game.chances` order), with both players playing the average
+    /// strategy. Only a full solver has the rest of the tree to work them out.
+    pub fn first_deal_values(&self) -> [Vec<f32>; 2] {
+        [0, 1].map(|player| {
+            let jobs = self.jobs(player, Pass::Evaluate);
+            let values = self.rivers_evaluate_threaded(&jobs, player);
+            self.game.chances.iter().flat_map(|c| values.get(c).cloned().unwrap_or_default()).collect()
+        })
+    }
+
+    /// Loads a library solution into an instance that holds the first street
+    /// (`Role::Turn`), from `first_street_sums` and `first_deal_values`.
+    pub fn load_library(&mut self, sums: &[f32], values: [&[f32]; 2]) -> Result<(), String> {
+        if self.role != Role::Turn {
+            return Err("A library solution loads into a first-street instance".into());
+        }
+        let nodes: Vec<usize> = self.first_street().collect();
+        let mut at = 0;
+        for i in nodes {
+            let size = self.data[i].strategy_sum.len();
+            self.data[i].strategy_sum = sums.get(at..at + size).ok_or("Too few strategy sums")?.to_vec();
+            at += size;
+        }
+        if at != sums.len() {
+            return Err("Too many strategy sums".into());
+        }
+        let mut library = [HashMap::new(), HashMap::new()];
+        for player in 0..2 {
+            let n = 2 * self.game.hands[player].len();
+            if values[player].len() != n * self.game.chances.len() {
+                return Err("Wrong number of values".into());
+            }
+            for (&c, v) in self.game.chances.iter().zip(values[player].chunks_exact(n.max(1))) {
+                library[player].insert(c, v.to_vec());
+            }
+        }
+        self.library = Some(library);
+        Ok(())
+    }
+
+    /// Whether this is a library solution, which ends at the first deal.
+    pub fn is_library(&self) -> bool {
+        self.library.is_some()
+    }
+
+    /// Decisions before the first deal.
+    fn first_street(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.data.len()).filter(|&i| {
+            self.game.node_card[i].is_none() && matches!(self.game.tree.nodes[i], Node::Decision { .. })
+        })
+    }
+
+    /// The tree config, ranges and board that make the spot after `line`
+    /// (ending with a dealt card) a spot of its own, as `solve_start`
+    /// parameters: the board with the cards dealt, the pot and stacks there,
+    /// and each player's range as the hands that reach it, weighted.
+    pub fn subgame(&self, line: &[&str]) -> Result<Subgame, String> {
+        let at = self.follow(line)?;
+        if line.is_empty() || at.actors.last() != Some(&None) {
+            return Err("A subgame starts just after a card is dealt".into());
+        }
+        let put_in = match &self.game.tree.nodes[at.node] {
+            Node::Decision { put_in, .. } => put_in[0],
+            Node::Chance { put_in, .. } => *put_in,
+            Node::Showdown { put_in, .. } => *put_in,
+            Node::Fold { .. } => return Err("The hand is over".into()),
+        };
+        let mut board = self.game.board.clone();
+        board.extend(&at.dealt);
+        let ranges = [0, 1].map(|p| {
+            self.game.hands[p]
+                .iter()
+                .zip(&at.reach[p])
+                .filter(|&(_, &w)| w > 1e-6)
+                .map(|(h, &w)| (*h, w.min(1.0)))
+                .collect::<Vec<_>>()
+        });
+        Ok(Subgame { board, pot: self.game.pot() + 2.0 * put_in, stack: self.game.tree.config.stack - put_in, ranges })
+    }
+
     fn owned_nodes(&self) -> impl Iterator<Item = usize> + '_ {
         (0..self.data.len()).filter(|&i| !self.data[i].strategy_sum.is_empty())
     }
@@ -995,7 +1093,7 @@ impl PostflopSolver {
         let (actor, children) = match &self.game.tree.nodes[node] {
             Node::Decision { player: p, children, .. } => (*p, children),
             Node::Chance { cards, .. } => {
-                if let Some(values) = given {
+                if let Some(values) = given.or(self.library.as_ref().map(|l| &l[player])) {
                     return match values.get(&node) {
                         Some(v) => (v[..n_hands].to_vec(), v[n_hands..].to_vec()),
                         None => (vec![0.0; n_hands], vec![0.0; n_hands]),
@@ -1040,6 +1138,9 @@ impl PostflopSolver {
     /// Exploitability and expected values together, for the cost of one.
     pub fn measure(&self) -> Measure {
         let [(ev0, br0), (ev1, br1)] = [0, 1].map(|player| {
+            if let Some(library) = &self.library {
+                return self.finish_evaluate(player, &library[player]);
+            }
             let jobs = self.jobs(player, Pass::Evaluate);
             let rivers = self.rivers_evaluate_threaded(&jobs, player);
             self.finish_evaluate(player, &rivers)
@@ -1163,6 +1264,7 @@ impl PostflopSolver {
                     taken.push(actions[a].label());
                     node = children[a];
                 }
+                Node::Chance { .. } if self.library.is_some() => break,
                 Node::Chance { cards, children, .. } => {
                     let held = [self.game.hands[0][hands[0]], self.game.hands[1][hands[1]]];
                     let probs: Vec<f64> =
@@ -1198,6 +1300,16 @@ impl PostflopSolver {
         };
         Ok(won + half_pot)
     }
+}
+
+/// A spot within a spot, from `PostflopSolver::subgame`.
+#[derive(Clone, Debug)]
+pub struct Subgame {
+    pub board: Vec<Card>,
+    pub pot: f64,
+    pub stack: f64,
+    /// Each player's hands that reach it, with their weights.
+    pub ranges: [Vec<(Hand, f64)>; 2],
 }
 
 /// How good the current solution is.

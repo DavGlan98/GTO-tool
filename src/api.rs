@@ -22,12 +22,30 @@ use crate::holdem::postflop::{Pass, PostflopGame, PostflopSolver, Role};
 use crate::holdem::tree::{Node, StreetSizes, TreeConfig, parse_sizes};
 use crate::holdem::view::node_view;
 
-#[derive(Default)]
 pub struct Api {
     solver: Option<PostflopSolver>,
+    /// The most memory one solve may use for its learned data.
+    memory_limit: usize,
+}
+
+impl Default for Api {
+    fn default() -> Api {
+        Api { solver: None, memory_limit: MEMORY_LIMIT }
+    }
 }
 
 impl Api {
+    /// An interface with a different memory limit, such as for batch
+    /// solving natively, where a big spot can use the machine's memory.
+    pub fn with_memory_limit(bytes: usize) -> Api {
+        Api { solver: None, memory_limit: bytes }
+    }
+
+    /// The solver, for native tools that drive it directly.
+    pub fn solver_mut(&mut self) -> Option<&mut PostflopSolver> {
+        self.solver.as_mut()
+    }
+
     pub fn handle(&mut self, request: &str) -> String {
         let mut lines = request.lines();
         let command = lines.next().unwrap_or("").trim();
@@ -40,6 +58,7 @@ impl Api {
             "view" => self.view(&params),
             "deal" => self.deal(&params),
             "answer" => self.answer(&params),
+            "subgame" => self.subgame(&params),
             other => Err(format!("Unknown command: {other}")),
         };
         match result {
@@ -129,7 +148,9 @@ impl Api {
         // `handle_binary`).
         let role = match get("role", "full") {
             "full" => Role::Full,
-            "turn" => Role::Turn,
+            // A library solution: the first street only, loaded with
+            // LOAD_LIBRARY rather than solved.
+            "turn" | "library" => Role::Turn,
             "rivers" => Role::Rivers(
                 get("cards", "")
                     .split(',')
@@ -148,14 +169,15 @@ impl Api {
         // instance holds the data for its own cards.
         let memory = game.memory_needed();
         let held = match &role {
+            _ if get("role", "") == "library" => 0,
             Role::Full => memory,
             Role::Turn => memory / 2,
             Role::Rivers(ks) => memory / deal_cards.max(1) * ks.len(),
         };
-        if held > MEMORY_LIMIT {
+        if held > self.memory_limit {
             let limit = match role {
-                Role::Turn => 2 * MEMORY_LIMIT,
-                _ => MEMORY_LIMIT,
+                Role::Turn => 2 * self.memory_limit,
+                _ => self.memory_limit,
             };
             return Err(format!(
                 "This spot needs about {} MB, more than the {} MB limit. Use fewer bet sizes (especially on the earlier streets), fewer raises, or narrower ranges.",
@@ -223,6 +245,57 @@ impl Api {
         out.push(']');
         Ok(out)
     }
+
+    /// The spot after `line` (ending with a dealt card) as `solve_start`
+    /// parameters, with the same bet sizes: how a library flop goes on to a
+    /// turn, solved from the ranges the flop line leaves.
+    fn subgame(&self, params: &HashMap<&str, &str>) -> Result<String, String> {
+        let solver = self.solver()?;
+        let line = split_line(params);
+        let refs: Vec<&str> = line.iter().map(String::as_str).collect();
+        let sub = solver.subgame(&refs)?;
+        if sub.ranges.iter().any(Vec::is_empty) {
+            return Err("The solution never reaches this point".into());
+        }
+        let config = &solver.game.tree.config;
+        let board: String = sub.board.iter().map(|&c| card_name(c)).collect();
+        let range = |p: usize| -> String {
+            let items: Vec<String> = sub.ranges[p]
+                .iter()
+                .map(|&(h, w)| {
+                    if w >= 0.99999 {
+                        hand_name(h)
+                    } else {
+                        let weight = format!("{w:.5}");
+                        format!("{}:{}", hand_name(h), weight.trim_end_matches('0').trim_end_matches('.'))
+                    }
+                })
+                .collect();
+            items.join(",")
+        };
+        let mut text = format!(
+            "board={board}\npot={}\nstack={}\noop={}\nip={}\nmax_raises={}",
+            number(sub.pot),
+            number(sub.stack.max(0.0)),
+            range(0),
+            range(1),
+            config.max_raises
+        );
+        for (prefix, sizes) in [("flop_", &config.flop), ("turn_", &config.turn), ("", &config.river)] {
+            for (p, who) in ["oop", "ip"].iter().enumerate() {
+                write!(text, "\n{prefix}{who}_bets={}\n{prefix}{who}_raises={}", percents(&sizes.bets[p]), percents(&sizes.raises[p]))
+                    .unwrap();
+            }
+            write!(text, "\n{prefix}allin={}", if sizes.all_in { "yes" } else { "no" }).unwrap();
+        }
+        Ok(format!(",\"params\":{}", string(&text)))
+    }
+}
+
+/// Sizes (fractions of the pot) as the percentages `parse_sizes` reads.
+fn percents(sizes: &[f64]) -> String {
+    let items: Vec<String> = sizes.iter().map(|x| number((x * 100.0 * 1000.0).round() / 1000.0)).collect();
+    items.join(",")
 }
 
 // --- Split solving ---------------------------------------------------------
@@ -234,6 +307,7 @@ const RIVER_PASS: u32 = 3;
 const FINISH_PASS: u32 = 4;
 const EXPORT_SUMS: u32 = 5;
 const IMPORT_SUMS: u32 = 6;
+const LOAD_LIBRARY: u32 = 7;
 
 impl Api {
     /// Split solving's hot path, in binary to keep the numbers cheap to
@@ -248,6 +322,8 @@ impl Api {
     ///   evaluation the player's value and best-response value (two f64)
     /// - `EXPORT_SUMS` -> this instance's average-strategy sums
     /// - `IMPORT_SUMS n card...` + sums -> nothing
+    /// - `LOAD_LIBRARY sums values0 values1` + that many numbers of each
+    ///   (see `library.rs`) -> nothing
     ///
     /// `pass` is 0 for CFR, 1 for evaluation.
     pub fn handle_binary(&mut self, request: &[u8]) -> Result<Vec<u8>, String> {
@@ -293,6 +369,16 @@ impl Api {
                 let n = words(2)?[1] as usize;
                 let cards: Vec<usize> = words(2 + n)?[2..].iter().map(|&k| k as usize).collect();
                 solver.import_sums(&cards, &floats(2 + n))?;
+                vec![]
+            }
+            LOAD_LIBRARY => {
+                let w = words(4)?;
+                let all = floats(4);
+                let (a, b, c) = (w[1] as usize, w[2] as usize, w[3] as usize);
+                if all.len() != a + b + c {
+                    return Err("Wrong amount of library data".into());
+                }
+                solver.load_library(&all[..a], [&all[a..a + b], &all[a + b..]])?;
                 vec![]
             }
             other => return Err(format!("Unknown operation: {other}")),
@@ -488,6 +574,9 @@ impl Api {
                 )
                 .unwrap();
             }
+            Node::Chance { put_in, .. } if solver.is_library() => {
+                write!(out, ",\"ended\":\"street\",\"pot\":{}", number(solver.game.pot() + 2.0 * put_in)).unwrap();
+            }
             terminal => {
                 let (how, pot) = match terminal {
                     Node::Fold { put_in, .. } => ("fold", put_in[0] + put_in[1]),
@@ -518,7 +607,8 @@ impl Api {
     }
 }
 
-/// The most memory a solve may use for its learned data.
+/// The most memory a solve may use for its learned data, by default: about
+/// what a browser allows one WebAssembly instance.
 const MEMORY_LIMIT: usize = 1 << 30;
 
 fn cards(list: &[Card]) -> String {

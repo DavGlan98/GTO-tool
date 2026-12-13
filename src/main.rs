@@ -12,6 +12,7 @@ use gto::holdem::presets;
 use gto::holdem::postflop::{PostflopGame, PostflopSolver};
 use gto::holdem::tree::{StreetSizes, TreeConfig, chips, parse_sizes};
 use gto::holdem::view::node_view;
+use gto::library;
 
 const USAGE: &str = "\
 Usage:
@@ -19,6 +20,7 @@ Usage:
   gto turn  [options]     Solve a turn spot (and every river after it)
   gto flop  [options]     Solve a flop spot (and every turn and river)
   gto ranges              List the preset preflop ranges (use them as @id)
+  gto batch [options]     Solve the library's spots for the web app
   gto kuhn  [options]     Solve Kuhn poker (a test game)
   gto leduc [options]     Solve Leduc hold'em (a test game)
 
@@ -46,6 +48,12 @@ River, turn and flop options:
                     the turn, e.g. \"Check,Check,Qh,Bet 10\"
                     (default: the first decision)
 
+Batch options:
+  --spots FILE      The spots to solve      (default library/spots.txt)
+  --out DIR         Where the files go      (default web/public/library)
+  --only ID         Only spots whose id (group/board) starts with ID
+  --dry-run yes     Only show each spot's size
+
 Kuhn / Leduc options:
   --iters N         Iterations (default 100000 for kuhn, 1000 for leduc)
   --algo NAME       cfr (vanilla) or cfr+ (default)
@@ -58,6 +66,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("ranges") => list_presets(),
+        Some("batch") => parse_flags(&args[1..]).and_then(|flags| run_batch(&flags)),
         Some(cmd @ ("river" | "turn" | "flop" | "kuhn" | "leduc")) => {
             parse_flags(&args[1..]).and_then(|flags| match cmd {
                 "river" | "turn" | "flop" => run_spot(cmd, &flags),
@@ -77,6 +86,16 @@ fn main() -> ExitCode {
 }
 
 type Flags = HashMap<String, String>;
+
+fn run_batch(flags: &Flags) -> Result<(), String> {
+    check_flags(flags, &["spots", "out", "only", "dry-run"])?;
+    let spots = flags.get("spots").map_or("library/spots.txt", String::as_str);
+    let text = std::fs::read_to_string(spots).map_err(|e| format!("{spots}: {e}"))?;
+    let groups = library::parse_spots(&text)?;
+    let out = flags.get("out").map_or("web/public/library", String::as_str);
+    let dry_run = flag(flags, "dry-run", "no".to_string())? == "yes";
+    library::batch(&groups, std::path::Path::new(out), flags.get("only").map(String::as_str), dry_run)
+}
 
 fn parse_flags(args: &[String]) -> Result<Flags, String> {
     let mut flags = HashMap::new();

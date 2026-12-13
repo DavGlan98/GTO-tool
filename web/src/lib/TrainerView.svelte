@@ -74,6 +74,7 @@
 
   function resultText(s: TrainerState): string {
     const r = s.result ?? 0;
+    if (s.ended === 'street') return 'On to the turn: the library covers the flop. Solve any turn from the Strategy tab.';
     if (s.ended === 'fold') {
       const heroFolded = s.actors[s.actors.length - 1] === hero;
       if (heroFolded) return r < 0 ? `You folded, losing the ${chips(-r)} you bet.` : 'You folded.';

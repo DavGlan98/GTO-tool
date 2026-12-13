@@ -97,6 +97,16 @@ self.onmessage = async (event: MessageEvent) => {
     self.postMessage({ type: 'reply', id: msg.id, reply: callText(w, msg.text) });
     return;
   }
+  if (msg.type === 'library') {
+    let reply;
+    try {
+      reply = await loadLibrary(w, msg.url);
+    } catch (e) {
+      reply = { ok: false, error: (e as Error).message };
+    }
+    self.postMessage({ type: 'reply', id: msg.id, reply });
+    return;
+  }
   if (msg.type === 'solve') {
     stopRequested = false;
     let reply;
@@ -108,6 +118,33 @@ self.onmessage = async (event: MessageEvent) => {
     self.postMessage({ type: 'reply', id: msg.id, reply });
   }
 };
+
+/**
+ * Loads a library file (see src/library.rs): the spot's parameters, a JSON
+ * summary, then a LOAD_LIBRARY request to pass on as it is.
+ */
+async function loadLibrary(w: Exports, url: string): Promise<any> {
+  const reply = await fetch(url);
+  if (!reply.ok) throw new Error(`Could not load ${url}: ${reply.status}`);
+  const bytes = new Uint8Array(await reply.arrayBuffer());
+  const view = new DataView(bytes.buffer);
+  if (new TextDecoder().decode(bytes.subarray(0, 4)) !== 'GTOL' || view.getUint32(4, true) !== 1) {
+    throw new Error('Not a library file this version can read');
+  }
+  let at = 8;
+  const text = () => {
+    const n = view.getUint32(at, true);
+    const s = new TextDecoder().decode(bytes.subarray(at + 4, at + 4 + n));
+    at += 4 + n;
+    return s;
+  };
+  const params = text();
+  const summary = JSON.parse(text());
+  const start = callText(w, `solve_start\n${params}\nrole=library`);
+  if (!start.ok) return start;
+  callBinary(w, [], bytes.slice(at));
+  return { ok: true, summary };
+}
 
 /** Helpers to start: one per core, less one for this worker. */
 function helperCount(): number {

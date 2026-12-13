@@ -18,7 +18,8 @@
     view,
     line,
     navigate,
-  }: { view: NodeView; line: string[]; navigate: (line: string[]) => void } = $props();
+    dealNote = '',
+  }: { view: NodeView; line: string[]; navigate: (line: string[]) => void; dealNote?: string } = $props();
 
   const colors = $derived(actionColors(view.actions));
   const byClass = $derived(Object.fromEntries(view.classes.map((c) => [c.class, c])) as Record<string, ClassStrategy>);
@@ -61,7 +62,9 @@
         <h2>Deal the {nextStreet}</h2>
         <span class="muted">pot {chips(view.pot)}</span>
       </header>
-      <p class="muted">Pick the {nextStreet} card to see how both players continue. Every card was solved.</p>
+      <p class="muted">
+        {dealNote || `Pick the ${nextStreet} card to see how both players continue. Every card was solved.`}
+      </p>
       <div class="deck">
         {#each SUITS as suit}
           {#each RANKS as rank}

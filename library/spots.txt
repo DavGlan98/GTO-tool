@@ -1,0 +1,37 @@
+# The library: spots solved ahead of time with `cargo run --release -- batch`,
+# for the web app to load at once (see src/library.rs).
+#
+# Each [group] shares its settings; `boards` lists its flops. Other keys are
+# solve_start parameters: sizes in % of the pot, flop_ for the flop, turn_ for
+# the turn, plain for the river. A flop solve holds every turn and river, so
+# the trees are lean; the turn is solved again in the browser when chosen.
+
+[btn-vs-bb-srp]
+title=BTN open vs BB call · single-raised pot · 100bb
+pot=5.5
+stack=97.5
+oop=@bb-call-vs-btn
+ip=@btn-rfi
+max_raises=3
+# Flop: BTN c-bets a third of the pot; BB can check-raise.
+flop_oop_bets=
+flop_ip_bets=33
+flop_oop_raises=100
+flop_ip_raises=
+flop_allin=no
+# Turn and river: one bet size each, all-in allowed on the river.
+turn_oop_bets=66
+turn_ip_bets=66
+turn_oop_raises=
+turn_ip_raises=
+turn_allin=no
+oop_bets=75
+ip_bets=75
+oop_raises=
+ip_raises=
+allin=yes
+target=0.5
+max_iterations=600
+# Flops spread over the textures: high, middle and low; rainbow, two-tone and
+# monotone; connected, paired and broadway.
+boards=Ah7c2d, AsTs4d, AdKc5s, As4c3d, Ks7d2c, KdJs9d, KcQdJs, KsKd6c, Qs8d4c, QhTd6h, JcTh8d, Td9d3s, Th6c2s, 9h8c6d, 8h7h2s, 7d5c2h, 6s5s3d, 7h7d3s, Ks9s4s, 8c6c3c

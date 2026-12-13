@@ -4,8 +4,16 @@
   import RangeEditor from './lib/RangeEditor.svelte';
   import StrategyView from './lib/StrategyView.svelte';
   import TrainerView from './lib/TrainerView.svelte';
-  import { Engine, type NodeView, type Preset, type Progress } from './lib/engine';
-  import { chips } from './lib/cards';
+  import {
+    type Actor,
+    Engine,
+    type LibraryGroup,
+    type LibrarySpot,
+    type NodeView,
+    type Preset,
+    type Progress,
+  } from './lib/engine';
+  import { SUIT_COLOR, SUIT_SYMBOL, chips } from './lib/cards';
 
   const engine = new Engine();
   let presets: Preset[] = $state([]);
@@ -60,11 +68,102 @@
       maxRaises,
     ]),
   );
-  const stale = $derived(status === 'done' && settings !== solvedSettings);
+
+  // The library: flops solved ahead of time. The engine holds either the
+  // loaded flop ('flop') or a turn solved from it, named by the line to its
+  // turn card; '' when it holds neither.
+  let mode = $state<'library' | 'custom'>('custom');
+  let library: LibraryGroup[] = $state([]);
+  let groupId = $state('');
+  let loadedSpot: LibrarySpot | null = $state(null);
+  let engineHolds = '';
+  let prefixActors: Actor[] = [];
+  let turnSolving = $state(false);
+  let turnProgress: Progress | null = $state(null);
+  const group = $derived(library.find((g) => g.id === groupId));
+  const isCard = (step: string) => /^[2-9TJQKA][shdc]$/.test(step);
+  const stale = $derived(mode === 'custom' && status === 'done' && settings !== solvedSettings);
 
   onMount(async () => {
-    presets = await engine.presets();
+    [presets, library] = await Promise.all([engine.presets(), engine.libraryIndex()]);
+    if (library.length > 0) {
+      mode = 'library';
+      groupId = library[0].id;
+    }
   });
+
+  function setMode(next: 'library' | 'custom') {
+    if (next === mode || status === 'solving' || turnSolving) return;
+    mode = next;
+    status = 'idle';
+    view = null;
+    progress = null;
+    line = [];
+    loadedSpot = null;
+    engineHolds = '';
+    error = '';
+  }
+
+  async function openSpot(spot: LibrarySpot) {
+    if (status === 'solving' || turnSolving || !group) return;
+    error = '';
+    try {
+      engineHolds = '';
+      await engine.loadLibrary(spot);
+      engineHolds = 'flop';
+      loadedSpot = spot;
+      progress = { ...spot.summary };
+      solvedPot = Number(group.params.pot);
+      solveCount += 1;
+      status = 'done';
+      tab = 'strategy';
+      await navigate([]);
+    } catch (e) {
+      error = (e as Error).message;
+    }
+  }
+
+  /** Makes sure the engine holds the library flop, not a turn solved from it. */
+  async function holdFlop() {
+    if (engineHolds !== 'flop' && loadedSpot) {
+      engineHolds = '';
+      await engine.loadLibrary(loadedSpot);
+      engineHolds = 'flop';
+    }
+  }
+
+  async function showTab(next: 'strategy' | 'trainer') {
+    if (turnSolving) return;
+    if (mode === 'library') {
+      // Trainer hands play the library flop; back on the strategy, stop at
+      // the turn card rather than solve it again.
+      const k = line.findIndex(isCard);
+      try {
+        await holdFlop();
+        if (next === 'strategy' && k >= 0) await navigate(line.slice(0, k));
+      } catch (e) {
+        error = (e as Error).message;
+        return;
+      }
+    }
+    tab = next;
+  }
+
+  const rangeName = (text: string) => presets.find((p) => `@${p.id}` === text)?.name ?? text;
+  const pct = (text: string | undefined) => (text ? text.split(',').map((s) => `${s.trim()}%`).join(', ') : '');
+
+  function sizesText(p: Record<string, string>): string {
+    const street = (name: string, prefix: string) => {
+      const parts = [];
+      if (p[`${prefix}oop_bets`]) parts.push(`OOP bets ${pct(p[`${prefix}oop_bets`])}`);
+      if (p[`${prefix}ip_bets`]) parts.push(`IP bets ${pct(p[`${prefix}ip_bets`])}`);
+      if (p[`${prefix}oop_raises`]) parts.push(`OOP raises ${pct(p[`${prefix}oop_raises`])}`);
+      if (p[`${prefix}ip_raises`]) parts.push(`IP raises ${pct(p[`${prefix}ip_raises`])}`);
+      if (p[`${prefix}allin`] !== 'no') parts.push('all-in');
+      return `${name}: ${parts.join(', ') || 'checks only'}`;
+    };
+    return [street('Flop', 'flop_'), street('Turn', 'turn_'), street('River', '')].join(' · ');
+  }
 
   async function solve() {
     error = '';
@@ -118,11 +217,51 @@
   }
 
   async function navigate(next: string[]) {
+    error = '';
     try {
-      view = await engine.view(next);
+      const k = mode === 'library' ? next.findIndex(isCard) : -1;
+      if (mode === 'library' && k < 0) {
+        await holdFlop();
+        view = await engine.view(next);
+      } else if (mode === 'library') {
+        // Past the library flop: solve the turn from the ranges the flop
+        // line leaves, then show the rest of the line in that solve.
+        const key = next.slice(0, k + 1).join(',');
+        if (engineHolds !== key) {
+          await holdFlop();
+          const before = await engine.view(next.slice(0, k));
+          const params = await engine.subgame(next.slice(0, k + 1));
+          engineHolds = '';
+          turnSolving = true;
+          turnProgress = null;
+          line = next.slice(0, k + 1);
+          try {
+            await engine.solve(params, target, maxIterations, (p) => (turnProgress = p));
+          } finally {
+            turnSolving = false;
+          }
+          engineHolds = key;
+          prefixActors = [...before.actors, null];
+        }
+        const v = await engine.view(next.slice(k + 1));
+        view = { ...v, actors: [...prefixActors, ...v.actors] };
+      } else {
+        view = await engine.view(next);
+      }
       line = next;
     } catch (e) {
       error = (e as Error).message;
+      if (mode === 'library' && loadedSpot) {
+        // Back to the flop, where the line still makes sense.
+        try {
+          await holdFlop();
+          const k = line.findIndex(isCard);
+          if (k >= 0) line = line.slice(0, k);
+          view = await engine.view(line);
+        } catch {
+          // Keep the first error.
+        }
+      }
     }
   }
 
@@ -136,6 +275,50 @@
 
 <main>
   <section class="setup">
+    {#if library.length > 0}
+      <div class="mode">
+        <button class:active={mode === 'library'} onclick={() => setMode('library')}>Library</button>
+        <button class:active={mode === 'custom'} onclick={() => setMode('custom')}>Custom spot</button>
+      </div>
+    {/if}
+
+    {#if mode === 'library'}
+      <div class="panel">
+        <h3>Spot</h3>
+        <select bind:value={groupId}>
+          {#each library as g}<option value={g.id}>{g.title}</option>{/each}
+        </select>
+        {#if group}
+          <p class="muted small">
+            Pot {group.params.pot} · stacks {group.params.stack} behind · OOP {rangeName(group.params.oop)} vs IP
+            {rangeName(group.params.ip)}
+          </p>
+          <p class="muted small">{sizesText(group.params)}</p>
+        {/if}
+      </div>
+
+      <div class="panel">
+        <h3>Flop</h3>
+        <div class="flops">
+          {#each group?.spots ?? [] as spot}
+            <button
+              class="flop"
+              class:active={loadedSpot?.file === spot.file}
+              title="{spot.summary.exploitability.toFixed(2)}% exploitability"
+              onclick={() => openSpot(spot)}
+            >
+              {#each spot.board.match(/../g) ?? [] as c}
+                <span style:color={SUIT_COLOR[c[1]]}>{c[0]}{SUIT_SYMBOL[c[1]]}</span>
+              {/each}
+            </button>
+          {/each}
+        </div>
+        <p class="muted small">
+          Solved ahead of time, so they open at once. A turn is solved in your browser when you pick its card, from the
+          ranges the flop line leaves.
+        </p>
+      </div>
+    {:else}
     <div class="panel">
       <h3>Board</h3>
       <BoardPicker bind:board />
@@ -208,8 +391,10 @@
       <label class="check"><input type="checkbox" bind:checked={allIn} /> Always allow all-in</label>
     </div>
 
+    {/if}
+
     <div class="panel">
-      <h3>Accuracy</h3>
+      <h3>{mode === 'library' ? 'Turn solve accuracy' : 'Accuracy'}</h3>
       <div class="fields">
         <label>Stop at exploitability (% pot) <input type="number" min="0.01" step="0.1" bind:value={target} /></label>
         <label>Max iterations <input type="number" min="10" step="100" bind:value={maxIterations} /></label>
@@ -219,12 +404,24 @@
 
   <section class="results">
     <div class="solve-bar">
-      {#if status === 'solving'}
+      {#if mode === 'library'}
+        {#if loadedSpot && progress}
+          <div class="progress">
+            <div>
+              <strong>{loadedSpot.board.match(/../g)?.join(' ')}</strong>
+              <span class="muted"
+                >solved ahead of time · {progress.exploitability.toFixed(2)}% exploitability · {progress.iterations}
+                iterations</span
+              >
+            </div>
+          </div>
+        {/if}
+      {:else if status === 'solving'}
         <button class="primary" onclick={() => engine.stop()}>Stop</button>
       {:else}
         <button class="primary" onclick={solve}>{status === 'done' ? 'Solve again' : 'Solve'}</button>
       {/if}
-      {#if progress}
+      {#if progress && mode === 'custom'}
         <div class="progress">
           <div>
             <strong>{progress.exploitability.toFixed(2)}%</strong>
@@ -252,16 +449,49 @@
 
     {#if status === 'done' && view}
       <div class="view-tabs">
-        <button class:active={tab === 'strategy'} onclick={() => (tab = 'strategy')}>Strategy</button>
-        <button class:active={tab === 'trainer'} onclick={() => (tab = 'trainer')}>Trainer</button>
+        <button class:active={tab === 'strategy'} onclick={() => showTab('strategy')}>Strategy</button>
+        <button class:active={tab === 'trainer'} onclick={() => showTab('trainer')}>Trainer</button>
       </div>
-      {#if tab === 'strategy'}
-        <StrategyView {view} {line} {navigate} />
+      {#if turnSolving}
+        <div class="turn-solve">
+          <h2>Solving the turn ({line[line.length - 1]})…</h2>
+          {#if turnProgress}
+            <p>
+              <strong>{turnProgress.exploitability.toFixed(2)}%</strong>
+              <span class="muted">exploitability (target {target}%) · {turnProgress.iterations} iterations</span>
+            </p>
+            <div class="meter">
+              <div
+                style:width="{Math.min(100, Math.max(0, (Math.log(100 / turnProgress.exploitability) / Math.log(100 / target)) * 100))}%"
+              ></div>
+            </div>
+          {:else}
+            <p class="muted">Setting up…</p>
+          {/if}
+          <button onclick={() => engine.stop()}>Stop here</button>
+        </div>
+      {:else if tab === 'strategy'}
+        <StrategyView
+          {view}
+          {line}
+          {navigate}
+          dealNote={mode === 'library' && !line.some(isCard)
+            ? 'Pick the turn card: it is solved in your browser, from the ranges this line leaves (usually a few seconds).'
+            : ''}
+        />
       {:else}
         {#key solveCount}
           <TrainerView {engine} />
         {/key}
       {/if}
+    {:else if status === 'idle' && mode === 'library'}
+      <div class="empty">
+        <h2>Pick a flop</h2>
+        <p class="muted">
+          These spots were solved ahead of time by the same solver, so they open at once. Browse the strategy, follow a
+          line to the turn, or practise in the trainer.
+        </p>
+      </div>
     {:else if status === 'idle'}
       <div class="empty">
         <h2>Set up a spot and press Solve</h2>
@@ -383,6 +613,48 @@
     height: 100%;
     background: var(--accent);
     transition: width 0.15s;
+  }
+  .mode {
+    display: flex;
+    gap: 4px;
+  }
+  .mode button {
+    flex: 1;
+    padding: 8px;
+    font-weight: 600;
+  }
+  .mode button.active {
+    border-color: var(--accent);
+    color: var(--text);
+    background: var(--panel-2);
+  }
+  select {
+    width: 100%;
+  }
+  .flops {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 6px;
+  }
+  .flop {
+    padding: 6px 0;
+    font-weight: 700;
+    display: flex;
+    justify-content: center;
+    gap: 2px;
+    background: var(--panel-2);
+  }
+  .flop.active {
+    border-color: var(--accent);
+  }
+  .turn-solve {
+    padding: 40px 20px;
+    max-width: 520px;
+    margin: 0 auto;
+    text-align: center;
+  }
+  .turn-solve .meter {
+    margin: 8px 0 16px;
   }
   .error-box {
     background: #4a1f25;
