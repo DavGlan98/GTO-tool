@@ -1,0 +1,10 @@
+[package]
+name = "gto"
+version = "0.1.0"
+edition = "2024"
+description = "A self-computing GTO poker solver and trainer"
+
+[dependencies]
+
+[profile.release]
+debug = 1
