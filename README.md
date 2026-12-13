@@ -11,7 +11,11 @@ against the strategy (0 means exactly GTO).
 
 Needs Rust (https://rustup.rs).
 
-    cargo test --release                  # check the solver against known answers
+    cargo test                            # check the solver against known answers
+    cargo run --release -- river          # solve a sample hold'em river spot
+    cargo run --release -- river --line "Bet 10"   # IP's response to a half-pot bet
+    cargo run --release -- river --board AhKd7c4s2h --pot 30 --stack 70 \
+        --oop "AK,KQ,77,44,QJs,JTs" --ip "AA,KJ+,QQ" --bets "33,75"
     cargo run --release -- kuhn           # solve Kuhn poker with CFR+
     cargo run --release -- kuhn --algo cfr --iters 1000000
     cargo run --release -- leduc          # solve Leduc hold'em (round 1 shown)
@@ -28,12 +32,18 @@ sometimes blocked (os error 4551). Running `cargo test` without
 - `src/exploit.rs`: expected value, best response, and exploitability
 - `src/games/kuhn.rs`: Kuhn poker, with tests against its known equilibrium
 - `src/games/leduc.rs`: Leduc hold'em, with tests against its published game value
+- `src/holdem/`: no-limit hold'em
+  - `cards.rs`: card parsing and the hand evaluator
+  - `range.rs`: ranges in standard notation (`QQ+,ATs+,KQo:0.5`)
+  - `tree.rs`: the betting tree from bet and raise sizes
+  - `river.rs`: the river solver (Discounted CFR over whole ranges at once),
+    tested against the polarized-river toy game's exact solution
 
 ## Roadmap
 
 1. Kuhn poker (done)
 2. Leduc hold'em (done)
-3. River solver for no-limit hold'em
+3. River solver for no-limit hold'em (done)
 4. Turn and flop solving, with performance work
 5. Batch-solve a library of common spots
 6. Trainer front end
