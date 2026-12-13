@@ -15,11 +15,11 @@
 use std::collections::HashMap;
 use std::fmt::Write;
 
-use crate::holdem::cards::parse_cards;
+use crate::holdem::cards::{card_name, parse_cards};
 use crate::holdem::presets;
-use crate::holdem::range::class_name;
+use crate::holdem::range::{Hand, class_name, make_hand};
 use crate::holdem::river::{RiverGame, RiverSolver};
-use crate::holdem::tree::{TreeConfig, parse_sizes};
+use crate::holdem::tree::{Node, TreeConfig, parse_sizes};
 use crate::holdem::view::node_view;
 
 #[derive(Default)]
@@ -38,6 +38,8 @@ impl Api {
             "solve_start" => self.solve_start(&params),
             "solve_step" => self.solve_step(&params),
             "view" => self.view(&params),
+            "deal" => self.deal(&params),
+            "answer" => self.answer(&params),
             other => Err(format!("Unknown command: {other}")),
         };
         match result {
@@ -163,6 +165,222 @@ impl Api {
     }
 }
 
+// --- Trainer -------------------------------------------------------------
+
+/// A small, fast random number generator (xorshift64*), seeded by the page.
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Rng {
+        Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+
+    fn next_f64(&mut self) -> f64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    /// An index chosen with probability proportional to its weight.
+    fn pick(&mut self, weights: &[f64]) -> usize {
+        let total: f64 = weights.iter().sum();
+        let mut x = self.next_f64() * total;
+        for (i, w) in weights.iter().enumerate() {
+            if x < *w {
+                return i;
+            }
+            x -= w;
+        }
+        weights.iter().rposition(|&w| w > 0.0).unwrap_or(0)
+    }
+}
+
+/// How a trainer decision is graded. Any action the solution takes at least
+/// 5% of the time with the hand is fine: actions in a mix are worth the
+/// same, and small EV gaps between them are solver noise. Otherwise the
+/// grade depends on the EV given up, as a share of the pot at that moment.
+pub fn grade(loss_pct: f64, chosen_freq: f64, best_freq: f64) -> &'static str {
+    if chosen_freq >= best_freq - 1e-9 && chosen_freq > 0.0 {
+        "best"
+    } else if chosen_freq >= 0.05 || loss_pct <= 1.0 {
+        "correct"
+    } else if loss_pct <= 5.0 {
+        "inaccuracy"
+    } else if loss_pct <= 15.0 {
+        "mistake"
+    } else {
+        "blunder"
+    }
+}
+
+fn hand_name(hand: Hand) -> String {
+    card_name(hand[0]) + &card_name(hand[1])
+}
+
+impl Api {
+    fn find_hand(&self, player: usize, text: &str) -> Result<usize, String> {
+        let cards = parse_cards(text)?;
+        if cards.len() != 2 {
+            return Err(format!("Bad hand: {text}"));
+        }
+        self.solver()?.game.hand_index(player, make_hand(cards[0], cards[1])).ok_or(format!("{text} is not in the range"))
+    }
+
+    fn trainer_hands(&self, params: &HashMap<&str, &str>) -> Result<(usize, [usize; 2]), String> {
+        let hero: usize = match params.get("hero").copied() {
+            Some("0") => 0,
+            Some("1") => 1,
+            other => return Err(format!("Bad hero: {other:?}")),
+        };
+        let mut hands = [0; 2];
+        hands[hero] = self.find_hand(hero, params.get("hero_hand").copied().unwrap_or(""))?;
+        hands[1 - hero] = self.find_hand(1 - hero, params.get("villain_hand").copied().unwrap_or(""))?;
+        Ok((hero, hands))
+    }
+
+    fn rng(params: &HashMap<&str, &str>) -> Rng {
+        Rng::new(params.get("seed").and_then(|s| s.parse().ok()).unwrap_or(1))
+    }
+
+    /// Deals a hand to each player in proportion to the ranges, then plays
+    /// the opponent's actions until the hero must act.
+    fn deal(&self, params: &HashMap<&str, &str>) -> Result<String, String> {
+        let solver = self.solver()?;
+        let game = &solver.game;
+        let mut rng = Self::rng(params);
+        let hero = match params.get("hero").copied().unwrap_or("any") {
+            "0" => 0,
+            "1" => 1,
+            _ => (rng.next_f64() < 0.5) as usize,
+        };
+        let villain = 1 - hero;
+        let compatible = game.compatible_reach(hero, &game.weights[villain]);
+        let hero_weights: Vec<f64> = game.weights[hero].iter().zip(&compatible).map(|(w, c)| w * c).collect();
+        let h = rng.pick(&hero_weights);
+        let hand = game.hands[hero][h];
+        let villain_weights: Vec<f64> = game.hands[villain]
+            .iter()
+            .zip(&game.weights[villain])
+            .map(|(v, &w)| if v.iter().any(|c| hand.contains(c)) { 0.0 } else { w })
+            .collect();
+        let v = rng.pick(&villain_weights);
+        let mut hands = [0; 2];
+        hands[hero] = h;
+        hands[villain] = v;
+        let line = solver.play_on(&[], hands, hero, |p| rng.pick(p))?;
+        Ok(format!(
+            ",\"hero\":{hero},\"hero_hand\":{},\"villain_hand\":{}{}",
+            string(&hand_name(hand)),
+            string(&hand_name(game.hands[villain][v])),
+            self.trainer_state(&line, hands, hero)?
+        ))
+    }
+
+    /// Grades the hero's `action` at the end of `line`, then plays on
+    /// until the hero acts again or the hand ends.
+    fn answer(&self, params: &HashMap<&str, &str>) -> Result<String, String> {
+        let solver = self.solver()?;
+        let (hero, hands) = self.trainer_hands(params)?;
+        let mut line: Vec<String> = split_line(params);
+        let refs: Vec<&str> = line.iter().map(String::as_str).collect();
+        let detail = solver.hand_detail(&refs, hands[hero])?;
+        if detail.player != hero {
+            return Err("It is not the hero's turn".into());
+        }
+        let (node, _) = solver.follow(&refs)?;
+        let Node::Decision { actions, put_in, .. } = &solver.game.tree.nodes[node] else { unreachable!() };
+        let labels: Vec<String> = actions.iter().map(|a| a.label()).collect();
+        let action = params.get("action").copied().unwrap_or("");
+        let chosen = labels.iter().position(|l| l == action).ok_or(format!("No action {action} here"))?;
+        let pot = solver.game.pot() + put_in[0] + put_in[1];
+        let best_ev = detail.evs.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let loss = best_ev - detail.evs[chosen];
+        let loss_pct = loss / pot * 100.0;
+        let best_freq = detail.freqs.iter().cloned().fold(0.0, f64::max);
+        // Frequencies mean nothing for a hand the solution never brings here.
+        let grade = if detail.reached < 0.02 {
+            grade(loss_pct, 0.0, 0.0)
+        } else {
+            grade(loss_pct, detail.freqs[chosen], best_freq)
+        };
+
+        line.push(labels[chosen].clone());
+        let refs: Vec<&str> = line.iter().map(String::as_str).collect();
+        let mut rng = Self::rng(params);
+        line.extend(solver.play_on(&refs, hands, hero, |p| rng.pick(p))?);
+
+        let freqs: Vec<String> = detail.freqs.iter().map(|&f| number(f)).collect();
+        let evs: Vec<String> = detail.evs.iter().map(|&e| number(e)).collect();
+        let quoted: Vec<String> = labels.iter().map(|l| string(l)).collect();
+        Ok(format!(
+            ",\"graded\":{{\"actions\":[{}],\"chosen\":{chosen},\"freqs\":[{}],\"evs\":[{}],\"loss\":{},\"loss_pct\":{},\"grade\":{},\"reached\":{},\"pot\":{}}}{}",
+            quoted.join(","),
+            freqs.join(","),
+            evs.join(","),
+            number(loss),
+            number(loss_pct),
+            string(grade),
+            number(detail.reached),
+            number(pot),
+            self.trainer_state(&line, hands, hero)?
+        ))
+    }
+
+    /// Where the trainer's hand stands after `line`: the options if the
+    /// hero is to act, or the result if the hand is over.
+    fn trainer_state(&self, line: &[String], hands: [usize; 2], hero: usize) -> Result<String, String> {
+        let solver = self.solver()?;
+        let refs: Vec<&str> = line.iter().map(String::as_str).collect();
+        let (node, _) = solver.follow(&refs)?;
+        let quoted: Vec<String> = line.iter().map(|l| string(l)).collect();
+        let mut out = format!(",\"line\":[{}]", quoted.join(","));
+        match &solver.game.tree.nodes[node] {
+            Node::Decision { actions, put_in, .. } => {
+                let labels: Vec<String> = actions.iter().map(|a| string(&a.label())).collect();
+                write!(
+                    out,
+                    ",\"ended\":null,\"pot\":{},\"to_call\":{},\"actions\":[{}]",
+                    number(solver.game.pot() + put_in[0] + put_in[1]),
+                    number(put_in[1 - hero] - put_in[hero]),
+                    labels.join(",")
+                )
+                .unwrap();
+            }
+            terminal => {
+                let (how, pot) = match terminal {
+                    Node::Fold { put_in, .. } => ("fold", put_in[0] + put_in[1]),
+                    Node::Showdown { put_in } => ("showdown", 2.0 * put_in),
+                    Node::Decision { .. } => unreachable!(),
+                };
+                let result = solver.hand_result(&refs, hands, hero)?;
+                let half_pot = solver.game.pot() / 2.0;
+                let outcome = if (result - half_pot).abs() < 1e-9 {
+                    "split"
+                } else if result > half_pot {
+                    "won"
+                } else {
+                    "lost"
+                };
+                write!(
+                    out,
+                    ",\"ended\":{},\"outcome\":{},\"pot\":{},\"result\":{}",
+                    string(how),
+                    string(outcome),
+                    number(solver.game.pot() + pot),
+                    number(result)
+                )
+                .unwrap();
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn split_line(params: &HashMap<&str, &str>) -> Vec<String> {
+    params.get("line").copied().unwrap_or("").split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()
+}
+
 fn string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -209,6 +427,58 @@ mod tests {
         assert!(r.contains("\"ended\":\"showdown\""), "{r}");
         let r = api.handle("view\nline=Bet 99");
         assert!(r.contains("\"ok\":false") && r.contains("Options"), "{r}");
+    }
+
+    /// Pulls a field's raw JSON text out of a reply, good enough for tests.
+    fn field<'a>(json: &'a str, key: &str) -> &'a str {
+        let start = json.find(&format!("\"{key}\":")).unwrap_or_else(|| panic!("no {key} in {json}")) + key.len() + 3;
+        let rest = &json[start..];
+        let end = rest.find(|c| c == ',' || c == '}').unwrap();
+        rest[..end].trim_matches('"')
+    }
+
+    #[test]
+    fn trainer_plays_whole_hands() {
+        let mut api = Api::default();
+        api.handle("solve_start\nboard=Kh8d5c3s2h\npot=10\nstack=100\noop=88,QJs\nip=AK\noop_bets=100\nip_bets=\noop_raises=\nip_raises=\nallin=no");
+        api.handle("solve_step\niterations=500");
+        for seed in 1..40 {
+            let r = api.handle(&format!("deal\nhero=any\nseed={seed}"));
+            assert!(r.contains("\"ok\":true") && r.contains("\"ended\":null"), "{r}");
+            let hero = field(&r, "hero").to_string();
+            let (hh, vh) = (field(&r, "hero_hand").to_string(), field(&r, "villain_hand").to_string());
+            let line_start = r.find("\"line\":[").unwrap() + 8;
+            let line = r[line_start..r[line_start..].find(']').unwrap() + line_start].replace('"', "");
+            // IP sees OOP's action first; OOP acts at once.
+            assert_eq!(line.is_empty(), hero == "0", "{r}");
+            // Answer with the first action on offer, until the hand ends.
+            let mut line = line;
+            let mut r = r;
+            while field(&r, "ended") == "null" {
+                let a_start = r.find("\"actions\":[\"").unwrap() + 12;
+                let action = r[a_start..a_start + r[a_start..].find('"').unwrap()].to_string();
+                r = api.handle(&format!(
+                    "answer\nhero={hero}\nhero_hand={hh}\nvillain_hand={vh}\nline={line}\naction={action}\nseed={seed}"
+                ));
+                assert!(r.contains("\"graded\""), "{r}");
+                let ls = r.rfind("\"line\":[").unwrap() + 8;
+                line = r[ls..r[ls..].find(']').unwrap() + ls].replace('"', "");
+            }
+            assert!(r.contains("\"result\":") && r.contains("\"outcome\":"), "{r}");
+        }
+    }
+
+    #[test]
+    fn grades() {
+        assert_eq!(grade(0.0, 0.7, 0.7), "best");
+        assert_eq!(grade(0.5, 0.3, 0.7), "correct");
+        // In the mix: fine even if noise makes it look slightly worse.
+        assert_eq!(grade(3.0, 0.06, 0.56), "correct");
+        // Never played, but worth about the same: fine too.
+        assert_eq!(grade(0.8, 0.0, 1.0), "correct");
+        assert_eq!(grade(3.0, 0.0, 1.0), "inaccuracy");
+        assert_eq!(grade(10.0, 0.0, 1.0), "mistake");
+        assert_eq!(grade(40.0, 0.0, 1.0), "blunder");
     }
 
     #[test]

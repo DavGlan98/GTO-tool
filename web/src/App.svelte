@@ -3,6 +3,7 @@
   import BoardPicker from './lib/BoardPicker.svelte';
   import RangeEditor from './lib/RangeEditor.svelte';
   import StrategyView from './lib/StrategyView.svelte';
+  import TrainerView from './lib/TrainerView.svelte';
   import { Engine, type NodeView, type Preset, type Progress } from './lib/engine';
   import { chips } from './lib/cards';
 
@@ -28,6 +29,9 @@
   let error = $state('');
   let progress: Progress | null = $state(null);
   let solvedPot = $state(0);
+  let solvedBoard: string[] = $state([]);
+  let solveCount = $state(0);
+  let tab = $state<'strategy' | 'trainer'>('strategy');
   let solvedSettings = $state('');
   let line: string[] = $state([]);
   let view: NodeView | null = $state(null);
@@ -72,6 +76,8 @@
         (p) => (progress = p),
       );
       solvedPot = pot;
+      solvedBoard = [...board];
+      solveCount += 1;
       solvedSettings = snapshot;
       status = 'done';
       await navigate([]);
@@ -184,8 +190,18 @@
       </p>
     {/if}
 
-    {#if view}
-      <StrategyView {view} {line} {navigate} />
+    {#if status === 'done' && view}
+      <div class="view-tabs">
+        <button class:active={tab === 'strategy'} onclick={() => (tab = 'strategy')}>Strategy</button>
+        <button class:active={tab === 'trainer'} onclick={() => (tab = 'trainer')}>Trainer</button>
+      </div>
+      {#if tab === 'strategy'}
+        <StrategyView {view} {line} {navigate} />
+      {:else}
+        {#key solveCount}
+          <TrainerView {engine} board={solvedBoard} />
+        {/key}
+      {/if}
     {:else if status === 'idle'}
       <div class="empty">
         <h2>Set up a spot and press Solve</h2>
@@ -323,6 +339,25 @@
   }
   .ev {
     margin: 0 0 14px;
+  }
+  .view-tabs {
+    display: flex;
+    gap: 4px;
+    margin-bottom: 14px;
+    border-bottom: 1px solid var(--line);
+  }
+  .view-tabs button {
+    border: none;
+    border-bottom: 2px solid transparent;
+    border-radius: 0;
+    background: none;
+    padding: 8px 16px;
+    font-weight: 600;
+    color: var(--muted);
+  }
+  .view-tabs button.active {
+    color: var(--text);
+    border-bottom-color: var(--accent);
   }
   .empty {
     padding: 60px 20px;

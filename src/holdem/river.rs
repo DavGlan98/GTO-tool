@@ -68,6 +68,11 @@ impl RiverGame {
         Ok(RiverGame { tree: Tree::build(config), board: board.to_vec(), hands, weights, strength, by_strength, index_of })
     }
 
+    /// The index of `hand` in `player`'s range, if they can hold it.
+    pub fn hand_index(&self, player: usize, hand: Hand) -> Option<usize> {
+        self.index_of[player][combo_id(hand)]
+    }
+
     pub fn pot(&self) -> f64 {
         self.tree.config.pot
     }
@@ -363,6 +368,94 @@ impl RiverSolver {
         }
         Ok((node, reach))
     }
+
+    /// For one hand of the player to act at the end of `line`: how often
+    /// the solution takes each action with it, and what each action is worth.
+    pub fn hand_detail(&self, line: &[&str], hand: usize) -> Result<HandDetail, String> {
+        let (node, reach) = self.follow(line)?;
+        let Node::Decision { player, children, .. } = &self.game.tree.nodes[node] else {
+            return Err("The hand is already over".into());
+        };
+        let p = *player;
+        let n = self.game.hands[p].len();
+        if hand >= n {
+            return Err("No such hand".into());
+        }
+        let compatible = self.game.compatible_reach(p, &reach[1 - p])[hand];
+        if compatible <= 0.0 {
+            return Err("The opponent can never be here against this hand".into());
+        }
+        let half_pot = self.game.pot() / 2.0;
+        let evs = children
+            .iter()
+            .map(|&child| self.evaluate(child, p, &reach[1 - p], false)[hand] / compatible + half_pot)
+            .collect();
+        let strategy = self.average_strategy(node);
+        let freqs = (0..children.len()).map(|a| strategy[a * n + hand]).collect();
+        let reached = reach[p][hand] / self.game.weights[p][hand];
+        Ok(HandDetail { player: p, freqs, evs, reached })
+    }
+
+    /// Plays on from `line` with both players holding `hands` (indices into
+    /// their ranges) and following the solution, until `stop_at` must act or
+    /// the hand ends. `pick` chooses an action index given its probabilities.
+    pub fn play_on(
+        &self,
+        line: &[&str],
+        hands: [usize; 2],
+        stop_at: usize,
+        mut pick: impl FnMut(&[f64]) -> usize,
+    ) -> Result<Vec<String>, String> {
+        let (mut node, _) = self.follow(line)?;
+        let mut taken = Vec::new();
+        while let Node::Decision { player, actions, children, .. } = &self.game.tree.nodes[node] {
+            if *player == stop_at {
+                break;
+            }
+            let strategy = self.average_strategy(node);
+            let n = self.game.hands[*player].len();
+            let probs: Vec<f64> = (0..actions.len()).map(|a| strategy[a * n + hands[*player]]).collect();
+            let a = pick(&probs).min(actions.len() - 1);
+            taken.push(actions[a].label());
+            node = children[a];
+        }
+        Ok(taken)
+    }
+
+    /// What `player` gets back at the end of `line`, with the starting pot
+    /// counted as no one's: the winner gains the pot plus the loser's river
+    /// bets; the loser loses their river bets; a split returns half the pot.
+    pub fn hand_result(&self, line: &[&str], hands: [usize; 2], player: usize) -> Result<f64, String> {
+        let (node, _) = self.follow(line)?;
+        let half_pot = self.game.pot() / 2.0;
+        let won = match self.game.tree.nodes[node] {
+            Node::Fold { folder, put_in } => {
+                let amount = half_pot + put_in[folder];
+                if folder == player { -amount } else { amount }
+            }
+            Node::Showdown { put_in } => {
+                let mine = self.game.strength[player][hands[player]];
+                let theirs = self.game.strength[1 - player][hands[1 - player]];
+                (half_pot + put_in) * ((mine > theirs) as i32 - (mine < theirs) as i32) as f64
+            }
+            Node::Decision { .. } => return Err("The hand is not over yet".into()),
+        };
+        Ok(won + half_pot)
+    }
+}
+
+/// One hand's options at a decision, from `RiverSolver::hand_detail`.
+#[derive(Clone, Debug)]
+pub struct HandDetail {
+    pub player: usize,
+    /// How often the solution takes each action with this hand.
+    pub freqs: Vec<f64>,
+    /// Each action's expected value, with the starting pot counted as no
+    /// one's (so folding is worth minus what this player has bet so far).
+    pub evs: Vec<f64>,
+    /// The share of this hand's starting weight that the solution brings
+    /// here; near 0 means the frequencies are not meaningful.
+    pub reached: f64,
 }
 
 #[cfg(test)]
@@ -480,6 +573,45 @@ mod tests {
         let end = solver.exploitability();
         assert!(start > 10.0, "uniform random play should be very exploitable: {start}");
         assert!(end < 0.5, "exploitability after 300 iterations: {end}% of pot");
+    }
+
+    #[test]
+    fn hand_detail_and_results_match_theory() {
+        let g = game("Kh 8d 5c 3s 2h", "88,QJs", "AK", config(vec![1.0], vec![]));
+        let mut solver = RiverSolver::new(g);
+        solver.run(3000);
+        let hand = |p: usize, text: &str| {
+            let c = parse_cards(text).unwrap();
+            solver.game.hand_index(p, crate::holdem::range::make_hand(c[0], c[1])).unwrap()
+        };
+        let (eights, air, ak) = (hand(0, "8c8h"), hand(0, "QcJc"), hand(1, "AsKs"));
+
+        // OOP with air is indifferent: checking loses the showdown (0), and
+        // bluffing 10 into 10 against 50% calls is also worth 0.
+        let d = solver.hand_detail(&[], air).unwrap();
+        assert_eq!(d.player, 0);
+        assert!(d.evs[0].abs() < 0.05 && d.evs[1].abs() < 0.05, "{:?}", d.evs);
+        // With the nuts, betting (5 + 5 + 10 when called half the time = 15)
+        // beats checking (wins the 10 pot).
+        let d = solver.hand_detail(&[], eights).unwrap();
+        assert!((d.evs[0] - 10.0).abs() < 0.05 && (d.evs[1] - 15.0).abs() < 0.1, "{:?}", d.evs);
+        // IP facing the bet with a bluff-catcher: folding is worth 0 and
+        // calling breaks even (it wins 30 a third of the time, loses 10 two
+        // thirds of the time).
+        let d = solver.hand_detail(&["Bet 10"], ak).unwrap();
+        assert!(d.evs[0].abs() < 1e-9 && d.evs[1].abs() < 0.1, "{:?}", d.evs);
+
+        // Results: called with the nuts wins pot + call; a fold costs what
+        // was bet; a check-check with air loses nothing more.
+        assert_eq!(solver.hand_result(&["Bet 10", "Call"], [eights, ak], 0).unwrap(), 20.0);
+        assert_eq!(solver.hand_result(&["Bet 10", "Call"], [eights, ak], 1).unwrap(), -10.0);
+        assert_eq!(solver.hand_result(&["Bet 10", "Fold"], [air, ak], 0).unwrap(), 10.0);
+        assert_eq!(solver.hand_result(&["Check", "Check"], [air, ak], 0).unwrap(), 0.0);
+        assert!(solver.hand_result(&["Check"], [air, ak], 0).is_err());
+
+        // Playing on: OOP's first move is chosen, then it stops for IP.
+        let line = solver.play_on(&[], [eights, ak], 1, |p| if p[1] > 0.5 { 1 } else { 0 }).unwrap();
+        assert_eq!(line, ["Bet 10"]);
     }
 
     #[test]

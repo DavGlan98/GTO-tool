@@ -13,7 +13,8 @@ Live at https://davglan98.github.io/GTO-tool/ (rebuilt on every push to main).
 
 The solver compiled to WebAssembly, with a browser interface: pick a board,
 set ranges (presets or paint a 13x13 grid), choose bet sizes, solve, then
-click through the strategy. Everything runs in the browser; no server.
+click through the strategy. The Trainer tab deals you hands against the solution and
+grades each decision by the EV it gives up. Everything runs in the browser; no server.
 
     cd web
     npm install        # first time only
@@ -78,4 +79,4 @@ stopgap until the tool solves preflop itself.
 3. River solver for no-limit hold'em (done)
 4. Turn and flop solving, with performance work
 5. Batch-solve a library of common spots
-6. Trainer front end (web app started: river solver and strategy browser)
+6. Trainer front end (web app with river solver, strategy browser and trainer)

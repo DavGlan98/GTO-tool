@@ -33,6 +33,43 @@ export interface NodeView {
   classes: ClassStrategy[];
 }
 
+export type Grade = 'best' | 'correct' | 'inaccuracy' | 'mistake' | 'blunder';
+
+/** Where a trainer hand stands: the hero's options, or the result. */
+export interface TrainerState {
+  /** Every action so far, OOP's first. */
+  line: string[];
+  ended: 'fold' | 'showdown' | null;
+  pot: number;
+  to_call?: number;
+  actions?: string[];
+  outcome?: 'won' | 'lost' | 'split';
+  /** Chips the hero gets back, counting the starting pot as no one's. */
+  result?: number;
+}
+
+export interface Deal extends TrainerState {
+  hero: 0 | 1;
+  hero_hand: string;
+  villain_hand: string;
+}
+
+/** How the hero's decision compares with the solution, for their hand. */
+export interface Graded {
+  actions: string[];
+  chosen: number;
+  freqs: number[];
+  evs: number[];
+  loss: number;
+  loss_pct: number;
+  grade: Grade;
+  /** Share of this hand the solution brings to this spot. */
+  reached: number;
+  pot: number;
+}
+
+const seed = () => Math.floor(Math.random() * 2 ** 32);
+
 type Reply = { ok: true; [key: string]: any } | { ok: false; error: string };
 
 function encode(command: string, params: Record<string, string | number> = {}): string {
@@ -83,6 +120,23 @@ export class Engine {
 
   async view(line: string[]): Promise<NodeView> {
     return this.request('view', { line: line.join(',') });
+  }
+
+  /** Deals a trainer hand. `hero` is 0 (OOP), 1 (IP) or 'any'. */
+  async deal(hero: string): Promise<Deal> {
+    return this.request('deal', { hero, seed: seed() });
+  }
+
+  /** Grades the hero's action, then plays on to their next decision. */
+  async answer(deal: Deal, line: string[], action: string): Promise<TrainerState & { graded: Graded }> {
+    return this.request('answer', {
+      hero: deal.hero,
+      hero_hand: deal.hero_hand,
+      villain_hand: deal.villain_hand,
+      line: line.join(','),
+      action,
+      seed: seed(),
+    });
   }
 
   /** Solves until the target exploitability, the iteration cap, or stop(). */
