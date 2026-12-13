@@ -1,0 +1,232 @@
+<script lang="ts">
+  import type { ClassStrategy, NodeView } from './engine';
+  import { actionColors, chips, classCombos, gridClass, percent } from './cards';
+
+  let {
+    view,
+    line,
+    navigate,
+  }: { view: NodeView; line: string[]; navigate: (line: string[]) => void } = $props();
+
+  const colors = $derived(actionColors(view.actions));
+  const byClass = $derived(Object.fromEntries(view.classes.map((c) => [c.class, c])) as Record<string, ClassStrategy>);
+  const who = $derived(view.player === 0 ? 'OOP' : 'IP');
+  let hovered: string | null = $state(null);
+  const detail = $derived(hovered ? byClass[hovered] : undefined);
+</script>
+
+<div class="strategy">
+  <nav class="crumbs">
+    <button class="crumb" class:current={line.length === 0} onclick={() => navigate([])}>River</button>
+    {#each line as step, i}
+      <span class="sep">›</span>
+      <button class="crumb" class:current={i === line.length - 1} onclick={() => navigate(line.slice(0, i + 1))}
+        >{i % 2 === 0 ? 'OOP' : 'IP'} {step}</button
+      >
+    {/each}
+  </nav>
+
+  {#if view.player === null}
+    <div class="ended">
+      <h2>Hand over: {view.ended === 'fold' ? 'a player folded' : 'showdown'}</h2>
+      <p>Final pot {chips(view.pot)}.</p>
+      <button onclick={() => navigate(line.slice(0, -1))}>← Back</button>
+    </div>
+  {:else}
+    <header>
+      <h2>{who} to act</h2>
+      <span class="muted">pot {chips(view.pot)}{view.to_call > 0 ? ` · ${chips(view.to_call)} to call` : ''}</span>
+    </header>
+
+    <div class="actions">
+      {#each view.actions as action, i}
+        <button class="action" onclick={() => navigate([...line, action])} title="Follow this line">
+          <span class="swatch" style:background={colors[i]}></span>
+          <span class="name">{action}</span>
+          <span class="freq">{percent(view.overall[i])}</span>
+        </button>
+      {/each}
+    </div>
+
+    <div class="overall-bar">
+      {#each view.overall as f, i}
+        <div style:width="{f * 100}%" style:background={colors[i]}></div>
+      {/each}
+    </div>
+
+    {#if view.classes.length === 0}
+      <p class="muted">The solution never reaches this point.</p>
+    {:else}
+      <div class="body">
+        <div class="grid" role="grid" tabindex="-1" onpointerleave={() => (hovered = null)}>
+          {#each Array(13) as _, row}
+            {#each Array(13) as _, col}
+              {@const cls = gridClass(row, col)}
+              {@const c = byClass[cls]}
+              <div class="cell" class:empty={!c} role="gridcell" tabindex="-1" onpointerenter={() => (hovered = cls)}>
+                {#if c}
+                  <div class="bars" style:height="{Math.min(1, c.combos / classCombos(cls)) * 100}%">
+                    {#each c.freqs as f, i}
+                      <div style:width="{f * 100}%" style:background={colors[i]}></div>
+                    {/each}
+                  </div>
+                {/if}
+                <span>{cls}</span>
+              </div>
+            {/each}
+          {/each}
+        </div>
+
+        <aside class="detail">
+          {#if detail}
+            <h3>{detail.class}</h3>
+            <p class="muted">{detail.combos.toFixed(2)} of {classCombos(detail.class)} combos still in range</p>
+            {#each view.actions as action, i}
+              <div class="detail-row">
+                <span class="swatch" style:background={colors[i]}></span>
+                <span>{action}</span>
+                <span class="freq">{percent(detail.freqs[i])}</span>
+              </div>
+            {/each}
+          {:else if hovered}
+            <h3>{hovered}</h3>
+            <p class="muted">Not in {who}'s range at this point.</p>
+          {:else}
+            <p class="muted">
+              Hover a hand to see its strategy. Bar colours show how often each action is taken; bar height shows how
+              much of the hand is still in {who}'s range here.
+            </p>
+            <p class="muted">Click an action above to see what happens next.</p>
+          {/if}
+        </aside>
+      </div>
+    {/if}
+  {/if}
+</div>
+
+<style>
+  .crumbs {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    margin-bottom: 12px;
+  }
+  .crumb {
+    padding: 3px 8px;
+    font-size: 13px;
+  }
+  .crumb.current {
+    border-color: var(--accent);
+  }
+  .sep {
+    color: var(--muted);
+  }
+  header {
+    display: flex;
+    align-items: baseline;
+    gap: 12px;
+  }
+  h2 {
+    margin: 0 0 8px;
+    font-size: 20px;
+  }
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 8px;
+  }
+  .action {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 10px;
+  }
+  .action .freq {
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .swatch {
+    width: 12px;
+    height: 12px;
+    border-radius: 3px;
+    display: inline-block;
+    flex: none;
+  }
+  .overall-bar {
+    display: flex;
+    height: 8px;
+    border-radius: 4px;
+    overflow: hidden;
+    margin-bottom: 14px;
+    background: var(--panel-2);
+  }
+  .body {
+    display: flex;
+    gap: 16px;
+    align-items: flex-start;
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(13, 1fr);
+    gap: 2px;
+    flex: 1;
+    max-width: 620px;
+  }
+  .cell {
+    position: relative;
+    aspect-ratio: 1;
+    background: #161b26;
+    border-radius: 2px;
+    overflow: hidden;
+  }
+  .cell.empty span {
+    color: #3c4558;
+  }
+  .bars {
+    position: absolute;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    display: flex;
+  }
+  .cell span {
+    position: relative;
+    display: block;
+    text-align: center;
+    font-size: 11px;
+    font-weight: 600;
+    padding-top: 32%;
+    text-shadow: 0 0 3px #000;
+    pointer-events: none;
+  }
+  .detail {
+    width: 220px;
+    flex: none;
+    background: var(--panel-2);
+    border-radius: 8px;
+    padding: 12px;
+  }
+  .detail h3 {
+    margin: 0;
+    font-size: 22px;
+  }
+  .detail-row {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    padding: 3px 0;
+  }
+  .detail-row .freq {
+    margin-left: auto;
+    font-variant-numeric: tabular-nums;
+  }
+  .muted {
+    color: var(--muted);
+    font-size: 13px;
+  }
+  .ended {
+    padding: 24px 0;
+  }
+</style>

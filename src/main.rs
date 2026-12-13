@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -9,9 +9,9 @@ use gto::games::kuhn::Kuhn;
 use gto::games::leduc::Leduc;
 use gto::holdem::cards::{card_name, parse_cards};
 use gto::holdem::presets;
-use gto::holdem::range::class_name;
 use gto::holdem::river::{RiverGame, RiverSolver};
-use gto::holdem::tree::{Node, TreeConfig, chips};
+use gto::holdem::tree::{TreeConfig, chips, parse_sizes};
+use gto::holdem::view::node_view;
 
 const USAGE: &str = "\
 Usage:
@@ -93,15 +93,6 @@ fn check_flags(flags: &Flags, allowed: &[&str]) -> Result<(), String> {
     }
 }
 
-/// Parses "50,100" (percentages) into [0.5, 1.0].
-fn sizes(text: &str) -> Result<Vec<f64>, String> {
-    text.split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.trim_end_matches('%').parse::<f64>().map(|p| p / 100.0).map_err(|_| format!("Bad size: {s}")))
-        .collect()
-}
-
 fn run_river(flags: &Flags) -> Result<(), String> {
     check_flags(
         flags,
@@ -110,8 +101,8 @@ fn run_river(flags: &Flags) -> Result<(), String> {
     let board = parse_cards(flags.get("board").map_or("Ks7d2c9h3s", String::as_str))?;
     let oop = presets::resolve(flags.get("oop").map_or(DEFAULT_OOP, String::as_str))?;
     let ip = presets::resolve(flags.get("ip").map_or(DEFAULT_IP, String::as_str))?;
-    let bets = sizes(flags.get("bets").map_or("50,100", String::as_str))?;
-    let raises = sizes(flags.get("raises").map_or("100", String::as_str))?;
+    let bets = parse_sizes(flags.get("bets").map_or("50,100", String::as_str))?;
+    let raises = parse_sizes(flags.get("raises").map_or("100", String::as_str))?;
     let config = TreeConfig {
         pot: flag(flags, "pot", 20.0)?,
         stack: flag(flags, "stack", 90.0)?,
@@ -169,78 +160,40 @@ fn run_river(flags: &Flags) -> Result<(), String> {
 /// Prints who acts after `line`, their overall frequencies, and their
 /// strategy for each hand class.
 fn print_node(solver: &RiverSolver, line: &[&str]) -> Result<(), String> {
-    let (node, reach) = solver.follow(line)?;
-    let game = &solver.game;
+    let view = node_view(solver, line)?;
     let shown = if line.is_empty() { "start of the river".to_string() } else { line.join(", ") };
-    let Node::Decision { player, put_in, actions, .. } = &game.tree.nodes[node] else {
-        println!("\nAfter {shown}: the hand is over.");
+    let Some(p) = view.player else {
+        println!("\nAfter {shown}: the hand is over ({}).", view.ended.unwrap_or(""));
         return Ok(());
     };
-    let p = *player;
-    let labels: Vec<String> = actions.iter().map(|a| a.label()).collect();
-    let pot_now = game.tree.config.pot + put_in[0] + put_in[1];
-    let to_call = put_in[1 - p] - put_in[p];
     println!(
         "\n{} to act after: {shown}   (pot {}, to call {})",
         if p == 0 { "OOP" } else { "IP" },
-        chips(pot_now),
-        chips(to_call)
+        chips(view.pot),
+        chips(view.to_call)
     );
-
-    // A hand's weight here: how often the player still holds it, times how
-    // often the opponent still holds something it does not block.
-    let n = game.hands[p].len();
-    let compatible = game.compatible_reach(p, &reach[1 - p]);
-    let weight: Vec<f64> = (0..n).map(|i| reach[p][i] * compatible[i]).collect();
-    let total: f64 = weight.iter().sum();
-    if total <= 0.0 {
+    if view.classes.is_empty() {
         println!("This line is never reached under the solution.");
         return Ok(());
     }
-    let strategy = solver.average_strategy(node);
-
-    let overall: Vec<String> = labels
-        .iter()
-        .enumerate()
-        .map(|(a, l)| {
-            let f: f64 = (0..n).map(|i| weight[i] * strategy[a * n + i]).sum::<f64>() / total;
-            format!("{l} {:.1}%", f * 100.0)
-        })
-        .collect();
+    let overall: Vec<String> =
+        view.actions.iter().zip(&view.overall).map(|(l, f)| format!("{l} {:.1}%", f * 100.0)).collect();
     println!("Overall: {}\n", overall.join("   "));
 
-    // Group combos by hand class, strongest class first.
-    let mut classes: BTreeMap<String, (u32, f64, f64, Vec<f64>)> = BTreeMap::new();
-    for i in 0..n {
-        if reach[p][i] <= 1e-9 {
-            continue;
-        }
-        let entry = classes.entry(class_name(game.hands[p][i])).or_insert((0, 0.0, 0.0, vec![0.0; labels.len()]));
-        entry.0 = entry.0.max(game.strength[p][i]);
-        entry.1 += reach[p][i];
-        entry.2 += weight[i];
-        for (a, f) in entry.3.iter_mut().enumerate() {
-            *f += weight[i] * strategy[a * n + i];
-        }
-    }
-    let mut rows: Vec<_> = classes.into_iter().collect();
-    rows.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(&b.0)));
-
-    let width = labels.iter().map(|l| l.len()).max().unwrap_or(0).max(6);
+    let width = view.actions.iter().map(|l| l.len()).max().unwrap_or(0).max(6);
     print!("{:<6} {:>7}", "Hand", "Combos");
-    for l in &labels {
+    for l in &view.actions {
         print!("  {l:>width$}");
     }
     println!();
-    for (class, (_, combos, w, freqs)) in rows {
-        print!("{class:<6} {combos:>7.2}");
-        for f in freqs {
-            let pct = if w > 0.0 { f / w * 100.0 } else { 0.0 };
-            print!("  {:>width$}", format!("{pct:.0}%"));
+    for c in &view.classes {
+        print!("{:<6} {:>7.2}", c.class, c.combos);
+        for f in &c.freqs {
+            print!("  {:>width$}", format!("{:.0}%", f * 100.0));
         }
         println!();
     }
-    println!("\nTo look deeper, add --line \"{}\" with one of: {}", shown_prefix(line), labels.join(", "));
+    println!("\nTo look deeper, add --line \"{}\" with one of: {}", shown_prefix(line), view.actions.join(", "));
     Ok(())
 }
 

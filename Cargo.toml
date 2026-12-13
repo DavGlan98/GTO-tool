@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 description = "A self-computing GTO poker solver and trainer"
 
+[lib]
+crate-type = ["rlib", "cdylib"]
+
 [dependencies]
 
 [profile.release]
@@ -12,3 +15,11 @@ debug = 1
 # Solver code is far too slow unoptimized, so optimize test and dev builds too.
 [profile.dev]
 opt-level = 2
+
+# The web app's build: small and fast, no debug info.
+[profile.wasm]
+inherits = "release"
+debug = false
+strip = true
+lto = true
+codegen-units = 1

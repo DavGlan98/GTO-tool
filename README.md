@@ -7,7 +7,20 @@ Minimization (CFR), not from hand-entered "correct" plays. Correctness is
 measured by exploitability, which is how much a perfect opponent could win
 against the strategy (0 means exactly GTO).
 
-## Run
+## Web app
+
+The solver compiled to WebAssembly, with a browser interface: pick a board,
+set ranges (presets or paint a 13x13 grid), choose bet sizes, solve, then
+click through the strategy. Everything runs in the browser; no server.
+
+    cd web
+    npm install        # first time only
+    npm run dev        # builds the solver, then opens at http://localhost:5173
+    npm run build      # a static site in web/dist, ready to host anywhere
+
+Needs the WebAssembly target once: `rustup target add wasm32-unknown-unknown`.
+
+## Command line
 
 Needs Rust (https://rustup.rs).
 
@@ -39,6 +52,9 @@ stopgap until the tool solves preflop itself.
 
 ## Layout
 
+- `src/api.rs`: the text-in, JSON-out interface the web app calls
+- `src/wasm.rs`: WebAssembly entry points around `api.rs`
+- `web/`: the Svelte web app; the solver runs in a Web Worker
 - `src/game.rs`: the `Game` trait that any poker variant implements
 - `src/cfr.rs`: the solver (vanilla CFR and CFR+)
 - `src/exploit.rs`: expected value, best response, and exploitability
@@ -49,6 +65,7 @@ stopgap until the tool solves preflop itself.
   - `range.rs`: ranges in standard notation (`QQ+,ATs+,KQo:0.5`)
   - `presets.rs`: the named ranges in `ranges/`
   - `tree.rs`: the betting tree from bet and raise sizes
+  - `view.rs`: the strategy at one point of the hand, per hand class
   - `river.rs`: the river solver (Discounted CFR over whole ranges at once),
     tested against the polarized-river toy game's exact solution
 
@@ -59,4 +76,4 @@ stopgap until the tool solves preflop itself.
 3. River solver for no-limit hold'em (done)
 4. Turn and flop solving, with performance work
 5. Batch-solve a library of common spots
-6. Trainer front end
+6. Trainer front end (web app started: river solver and strategy browser)

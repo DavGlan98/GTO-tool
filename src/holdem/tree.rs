@@ -50,6 +50,19 @@ pub fn chips(x: f64) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
+/// Parses sizes given in percent of the pot, "50,100" or "33%, 75%",
+/// into fractions [0.5, 1.0]. An empty string means no sizes.
+pub fn parse_sizes(text: &str) -> Result<Vec<f64>, String> {
+    text.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| match s.trim_end_matches('%').trim().parse::<f64>() {
+            Ok(p) if p > 0.0 => Ok(p / 100.0),
+            _ => Err(format!("Bad size: {s}")),
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug)]
 pub enum Node {
     /// `folder` gave up; each player had put `put_in` in on the river.

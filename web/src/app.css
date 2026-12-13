@@ -1,0 +1,63 @@
+:root {
+  --bg: #0f131b;
+  --panel: #151a24;
+  --panel-2: #1b2130;
+  --line: #2a3242;
+  --text: #e6eaf2;
+  --muted: #8b95a8;
+  --accent: #4f7cff;
+  color-scheme: dark;
+  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  color: var(--text);
+  background: var(--bg);
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: var(--text);
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+button {
+  padding: 5px 10px;
+  cursor: pointer;
+}
+
+button:hover:not(:disabled) {
+  border-color: #46516a;
+}
+
+button:disabled {
+  cursor: default;
+}
+
+input,
+select,
+textarea {
+  padding: 5px 8px;
+}
+
+input:focus,
+select:focus,
+textarea:focus {
+  outline: 1px solid var(--accent);
+}
+
+a {
+  color: #8fb0ff;
+}
+
+.error {
+  color: #ff8a8a;
+  font-size: 12px;
+}
