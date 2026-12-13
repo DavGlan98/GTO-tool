@@ -21,12 +21,74 @@ use super::cards::{Card, card_name, eval_best, parse_cards};
 use super::range::{Hand, Range};
 use super::tree::{Node, Tree, TreeConfig};
 
+use std::ops::{Add, AddAssign, Div, Mul, Sub};
+
+/// The number types the solver computes in: f32 in the hot walks over the
+/// tree (twice the numbers per SIMD instruction, half the memory traffic),
+/// f64 where results are reported.
+pub trait Real:
+    Copy + PartialOrd + Add<Output = Self> + Sub<Output = Self> + Mul<Output = Self> + Div<Output = Self> + AddAssign
+{
+    const ZERO: Self;
+    fn of(x: f64) -> Self;
+    fn get(self) -> f64;
+}
+
+impl Real for f32 {
+    const ZERO: f32 = 0.0;
+    fn of(x: f64) -> f32 {
+        x as f32
+    }
+    fn get(self) -> f64 {
+        self as f64
+    }
+}
+
+impl Real for f64 {
+    const ZERO: f64 = 0.0;
+    fn of(x: f64) -> f64 {
+        x
+    }
+    fn get(self) -> f64 {
+        self
+    }
+}
+
+fn to_f32(values: &[f64]) -> Vec<f32> {
+    values.iter().map(|&x| x as f32).collect()
+}
+
+/// A hand in showdown order, with what the showdown sweep needs kept
+/// together in memory.
+#[derive(Clone, Copy)]
+struct Ranked {
+    strength: u32,
+    index: u32,
+    cards: [u8; 2],
+}
+
 /// Hand strengths on one final (five-card) board.
 struct BoardEval {
     /// 0 for hands that hold one of the board's cards.
     strength: [Vec<u32>; 2],
-    /// Hand indices sorted from weakest to strongest.
-    by_strength: [Vec<usize>; 2],
+    /// The hands not blocked by the board, weakest to strongest.
+    ranked: [Vec<Ranked>; 2],
+}
+
+impl BoardEval {
+    fn new(strength: [Vec<u32>; 2], hands: &[Vec<Hand>; 2], board: &[Card]) -> BoardEval {
+        let ranked = std::array::from_fn(|p| {
+            let mut ranked: Vec<Ranked> = hands[p]
+                .iter()
+                .enumerate()
+                .filter(|(_, h)| !board.contains(&h[0]) && !board.contains(&h[1]))
+                .map(|(i, h)| Ranked { strength: strength[p][i], index: i as u32, cards: [h[0], h[1]] })
+                .collect();
+            ranked.sort_by_key(|r| r.strength);
+            ranked
+        });
+        BoardEval { strength, ranked }
+    }
 }
 
 /// Everything fixed about a spot: the board, both ranges, and the tree.
@@ -48,16 +110,15 @@ pub struct PostflopGame {
     evals: Vec<BoardEval>,
     /// For each player, the index of each two-card combo, if they hold it.
     index_of: [Vec<Option<usize>>; 2],
+    /// For each player's hand, the index of the same two cards in the
+    /// opponent's range, or `NONE`.
+    same_hand: [Vec<usize>; 2],
 }
+
+const NONE: usize = usize::MAX;
 
 fn combo_id(hand: Hand) -> usize {
     hand[0] as usize * 52 + hand[1] as usize
-}
-
-fn sorted_by_strength(strength: &[u32]) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..strength.len()).collect();
-    order.sort_by_key(|&i| strength[i]);
-    order
 }
 
 impl PostflopGame {
@@ -90,7 +151,7 @@ impl PostflopGame {
         let river_cards: Vec<Card> =
             if board.len() == 4 { (0..52).filter(|c| !board.contains(c)).collect() } else { vec![] };
         let evals = if river_cards.is_empty() {
-            vec![BoardEval { by_strength: [sorted_by_strength(&strength[0]), sorted_by_strength(&strength[1])], strength: strength.clone() }]
+            vec![BoardEval::new(strength.clone(), &hands, board)]
         } else {
             river_cards
                 .iter()
@@ -109,12 +170,17 @@ impl PostflopGame {
                             })
                             .collect()
                     });
-                    BoardEval { by_strength: [sorted_by_strength(&strength[0]), sorted_by_strength(&strength[1])], strength }
+                    let mut final_board = board.to_vec();
+                    final_board.push(card);
+                    BoardEval::new(strength, &hands, &final_board)
                 })
                 .collect()
         };
         let tree = Tree::build(config, &river_cards);
-        Ok(PostflopGame { tree, board: board.to_vec(), river_cards, hands, weights, strength, evals, index_of })
+        let same_hand = std::array::from_fn(|p| {
+            hands[p].iter().map(|&h| index_of[1 - p][combo_id(h)].unwrap_or(NONE)).collect()
+        });
+        Ok(PostflopGame { tree, board: board.to_vec(), river_cards, hands, weights, strength, evals, index_of, same_hand })
     }
 
     /// The index of `hand` in `player`'s range, if they can hold it.
@@ -136,16 +202,16 @@ impl PostflopGame {
     }
 
     /// `reach` with the hands that hold `card` taken out.
-    fn without_card(&self, player: usize, reach: &[f64], card: Card) -> Vec<f64> {
-        self.hands[player].iter().zip(reach).map(|(h, &r)| if h.contains(&card) { 0.0 } else { r }).collect()
+    fn without_card<F: Real>(&self, player: usize, reach: &[F], card: Card) -> Vec<F> {
+        self.hands[player].iter().zip(reach).map(|(h, &r)| if h.contains(&card) { F::ZERO } else { r }).collect()
     }
 
     /// For each of `player`'s hands, the opponent's total reach over hands
     /// that do not share a card with it.
-    pub fn compatible_reach(&self, player: usize, opp_reach: &[f64]) -> Vec<f64> {
+    pub fn compatible_reach<F: Real>(&self, player: usize, opp_reach: &[F]) -> Vec<F> {
         let opp = 1 - player;
-        let mut total = 0.0;
-        let mut per_card = [0.0f64; 52];
+        let mut total = F::ZERO;
+        let mut per_card = [F::ZERO; 52];
         for (hand, &r) in self.hands[opp].iter().zip(opp_reach) {
             total += r;
             per_card[hand[0] as usize] += r;
@@ -153,64 +219,65 @@ impl PostflopGame {
         }
         self.hands[player]
             .iter()
-            .map(|&h| {
+            .zip(&self.same_hand[player])
+            .map(|(&h, &same)| {
                 // The opponent holding this exact hand was subtracted twice.
-                let same = self.index_of[opp][combo_id(h)].map_or(0.0, |j| opp_reach[j]);
+                let same = if same == NONE { F::ZERO } else { opp_reach[same] };
                 total - per_card[h[0] as usize] - per_card[h[1] as usize] + same
             })
             .collect()
     }
 
     /// Counterfactual value of each of `player`'s hands at a terminal node.
-    fn terminal_values(&self, node: &Node, player: usize, opp_reach: &[f64]) -> Vec<f64> {
+    fn terminal_values<F: Real>(&self, node: &Node, player: usize, opp_reach: &[F]) -> Vec<F> {
         let half_pot = self.pot() / 2.0;
         match *node {
             Node::Fold { folder, put_in } => {
                 let amount = half_pot + put_in[folder];
-                let sign = if folder == player { -1.0 } else { 1.0 };
-                self.compatible_reach(player, opp_reach).into_iter().map(|r| sign * amount * r).collect()
+                let gain = F::of(if folder == player { -amount } else { amount });
+                self.compatible_reach(player, opp_reach).into_iter().map(|r| gain * r).collect()
             }
-            Node::Showdown { put_in, board } => self.showdown_values(player, opp_reach, half_pot + put_in, board),
+            Node::Showdown { put_in, board } => {
+                self.showdown_values(player, opp_reach, F::of(half_pot + put_in), board)
+            }
             _ => unreachable!("not a terminal node"),
         }
     }
 
     /// Wins `amount` against each weaker opponent hand and loses it against
     /// each stronger one, skipping opponent hands that share a card.
-    fn showdown_values(&self, player: usize, opp_reach: &[f64], amount: f64, board: usize) -> Vec<f64> {
-        let opp = 1 - player;
+    fn showdown_values<F: Real>(&self, player: usize, opp_reach: &[F], amount: F, board: usize) -> Vec<F> {
         let eval = &self.evals[board];
-        let (mine, theirs) = (&self.hands[player], &self.hands[opp]);
-        let (my_str, their_str) = (&eval.strength[player], &eval.strength[opp]);
-        let their_order = &eval.by_strength[opp];
-        let mut values = vec![0.0; mine.len()];
+        let (mine, theirs) = (&eval.ranked[player], &eval.ranked[1 - player]);
+        let mut values = vec![F::ZERO; self.hands[player].len()];
 
         // Weakest to strongest: add up the opponent hands we beat.
-        let (mut total, mut per_card, mut j) = (0.0, [0.0f64; 52], 0);
-        for &i in &eval.by_strength[player] {
-            while j < their_order.len() && their_str[their_order[j]] < my_str[i] {
-                let k = their_order[j];
-                total += opp_reach[k];
-                per_card[theirs[k][0] as usize] += opp_reach[k];
-                per_card[theirs[k][1] as usize] += opp_reach[k];
+        let (mut total, mut per_card, mut j) = (F::ZERO, [F::ZERO; 52], 0);
+        for m in mine {
+            while j < theirs.len() && theirs[j].strength < m.strength {
+                let t = theirs[j];
+                let r = opp_reach[t.index as usize];
+                total += r;
+                per_card[t.cards[0] as usize] += r;
+                per_card[t.cards[1] as usize] += r;
                 j += 1;
             }
-            let h = mine[i];
-            values[i] += amount * (total - per_card[h[0] as usize] - per_card[h[1] as usize]);
+            values[m.index as usize] = total - per_card[m.cards[0] as usize] - per_card[m.cards[1] as usize];
         }
 
-        // Strongest to weakest: add up the opponent hands that beat us.
-        let (mut total, mut per_card, mut j) = (0.0, [0.0f64; 52], 0);
-        for &i in eval.by_strength[player].iter().rev() {
-            while j < their_order.len() && their_str[their_order[their_order.len() - 1 - j]] > my_str[i] {
-                let k = their_order[their_order.len() - 1 - j];
-                total += opp_reach[k];
-                per_card[theirs[k][0] as usize] += opp_reach[k];
-                per_card[theirs[k][1] as usize] += opp_reach[k];
-                j += 1;
+        // Strongest to weakest: take off the opponent hands that beat us.
+        let (mut total, mut per_card, mut j) = (F::ZERO, [F::ZERO; 52], theirs.len());
+        for m in mine.iter().rev() {
+            while j > 0 && theirs[j - 1].strength > m.strength {
+                let t = theirs[j - 1];
+                let r = opp_reach[t.index as usize];
+                total += r;
+                per_card[t.cards[0] as usize] += r;
+                per_card[t.cards[1] as usize] += r;
+                j -= 1;
             }
-            let h = mine[i];
-            values[i] -= amount * (total - per_card[h[0] as usize] - per_card[h[1] as usize]);
+            let v = &mut values[m.index as usize];
+            *v = amount * (*v - (total - per_card[m.cards[0] as usize] - per_card[m.cards[1] as usize]));
         }
         values
     }
@@ -244,17 +311,125 @@ pub struct PostflopSolver {
 }
 
 /// Turns per-hand regrets into a strategy: each action in proportion to its
-/// positive regret, or uniform if none is positive.
-fn regret_matching(regret: &[f32], n_actions: usize, n_hands: usize) -> Vec<f64> {
-    let mut strategy = vec![0.0; regret.len()];
-    for i in 0..n_hands {
-        let total: f64 = (0..n_actions).map(|a| (regret[a * n_hands + i] as f64).max(0.0)).sum();
-        for a in 0..n_actions {
-            strategy[a * n_hands + i] =
-                if total > 0.0 { (regret[a * n_hands + i] as f64).max(0.0) / total } else { 1.0 / n_actions as f64 };
+/// positive regret, or uniform if none is positive. Loops run along hands,
+/// which sit next to each other in memory.
+fn regret_matching(regret: &[f32], n_actions: usize, n_hands: usize) -> Vec<f32> {
+    normalize(regret, n_actions, n_hands, |r| r.max(0.0))
+}
+
+/// Each hand's `weight(x)` over the actions, scaled to sum to 1, or uniform
+/// where they sum to 0.
+fn normalize<F: Real>(data: &[f32], n_actions: usize, n_hands: usize, weight: impl Fn(f32) -> F) -> Vec<F> {
+    let mut strategy: Vec<F> = data.iter().map(|&x| weight(x)).collect();
+    let mut total = vec![F::ZERO; n_hands];
+    for row in strategy.chunks_exact(n_hands) {
+        for (t, &s) in total.iter_mut().zip(row) {
+            *t += s;
+        }
+    }
+    let uniform = F::of(1.0 / n_actions as f64);
+    for row in strategy.chunks_exact_mut(n_hands) {
+        for (s, &t) in row.iter_mut().zip(&total) {
+            *s = if t > F::ZERO { *s / t } else { uniform };
         }
     }
     strategy
+}
+
+/// Discounted CFR with alpha 1.5, beta 0, gamma 2: older regrets and
+/// strategies fade, so early random play stops dragging the average.
+#[derive(Clone, Copy)]
+struct Discounts {
+    positive: f32,
+    negative: f32,
+    strategy: f32,
+}
+
+impl Discounts {
+    fn for_iteration(iteration: u32) -> Discounts {
+        let t = (iteration - 1) as f64;
+        let positive = t.powf(1.5) / (t.powf(1.5) + 1.0);
+        Discounts { positive: positive as f32, negative: 0.5, strategy: (t / (t + 1.0)).powi(2) as f32 }
+    }
+}
+
+/// Returns the counterfactual value of each of `player`'s hands at `node`,
+/// and updates `player`'s regrets and average strategy below it.
+fn cfr(
+    game: &PostflopGame,
+    data: &mut [NodeData],
+    d: Discounts,
+    node: usize,
+    player: usize,
+    own_reach: &[f32],
+    opp_reach: &[f32],
+) -> Vec<f32> {
+    let n_hands = game.hands[player].len();
+    let (actor, children) = match &game.tree.nodes[node] {
+        Node::Decision { player: p, children, .. } => (*p, children),
+        Node::Chance { cards, children, .. } => {
+            let weight = PostflopSolver::chance_weight(cards) as f32;
+            let mut values = vec![0.0; n_hands];
+            for (&card, &child) in cards.iter().zip(children) {
+                let own = game.without_card(player, own_reach, card);
+                let opp = game.without_card(1 - player, opp_reach, card);
+                let child_values = cfr(game, data, d, child, player, &own, &opp);
+                for ((v, cv), h) in values.iter_mut().zip(&child_values).zip(&game.hands[player]) {
+                    if !h.contains(&card) {
+                        *v += weight * cv;
+                    }
+                }
+            }
+            return values;
+        }
+        terminal => return game.terminal_values(terminal, player, opp_reach),
+    };
+    if opp_reach.iter().all(|&r| r == 0.0) {
+        return vec![0.0; n_hands];
+    }
+    let n_actions = children.len();
+    let n_actor = game.hands[actor].len();
+    let strategy = regret_matching(&data[node].regret, n_actions, n_actor);
+    let mut values = vec![0.0; n_hands];
+
+    if actor != player {
+        let mut reach = vec![0.0; n_actor];
+        for (&child, s) in children.iter().zip(strategy.chunks_exact(n_actor)) {
+            for ((r, &o), &p) in reach.iter_mut().zip(opp_reach).zip(s) {
+                *r = o * p;
+            }
+            for (v, cv) in values.iter_mut().zip(cfr(game, data, d, child, player, own_reach, &reach)) {
+                *v += cv;
+            }
+        }
+        return values;
+    }
+
+    let mut action_values = vec![0.0; n_actions * n_hands];
+    let mut reach = vec![0.0; n_hands];
+    for ((&child, s), av) in children.iter().zip(strategy.chunks_exact(n_hands)).zip(action_values.chunks_exact_mut(n_hands)) {
+        for ((r, &o), &p) in reach.iter_mut().zip(own_reach).zip(s) {
+            *r = o * p;
+        }
+        av.copy_from_slice(&cfr(game, data, d, child, player, &reach, opp_reach));
+        for ((v, &cv), &p) in values.iter_mut().zip(av.iter()).zip(s) {
+            *v += p * cv;
+        }
+    }
+
+    let NodeData { regret, strategy_sum } = &mut data[node];
+    for a in 0..n_actions {
+        let range = a * n_hands..(a + 1) * n_hands;
+        let rows = regret[range.clone()].iter_mut().zip(&mut strategy_sum[range.clone()]);
+        for ((((r, s), &av), &v), (&p, &o)) in
+            rows.zip(&action_values[range.clone()]).zip(&values).zip(strategy[range].iter().zip(own_reach))
+        {
+            let discount = if *r > 0.0 { d.positive } else { d.negative };
+            *r = *r * discount + av - v;
+            *s = *s * d.strategy + o * p;
+        }
+    }
+    values
 }
 
 /// Where a line of play leads, from `PostflopSolver::follow`.
@@ -297,10 +472,11 @@ impl PostflopSolver {
     pub fn run(&mut self, iterations: u32) {
         for _ in 0..iterations {
             self.iteration += 1;
+            let d = Discounts::for_iteration(self.iteration);
             for player in 0..2 {
-                let own = self.game.weights[player].clone();
-                let opp = self.game.weights[1 - player].clone();
-                self.cfr(0, player, &own, &opp);
+                let own = to_f32(&self.game.weights[player]);
+                let opp = to_f32(&self.game.weights[1 - player]);
+                cfr(&self.game, &mut self.data, d, 0, player, &own, &opp);
             }
         }
     }
@@ -311,82 +487,6 @@ impl PostflopSolver {
         1.0 / (cards.len() as f64 - 4.0)
     }
 
-    /// Returns the counterfactual value of each of `player`'s hands at `node`,
-    /// and updates `player`'s regrets and average strategy below it.
-    fn cfr(&mut self, node: usize, player: usize, own_reach: &[f64], opp_reach: &[f64]) -> Vec<f64> {
-        let n_hands = self.game.hands[player].len();
-        let (actor, children) = match &self.game.tree.nodes[node] {
-            Node::Decision { player: p, children, .. } => (*p, children.clone()),
-            Node::Chance { cards, children, .. } => {
-                let (cards, children) = (cards.clone(), children.clone());
-                let weight = Self::chance_weight(&cards);
-                let mut values = vec![0.0; n_hands];
-                for (&card, &child) in cards.iter().zip(&children) {
-                    let own = self.game.without_card(player, own_reach, card);
-                    let opp = self.game.without_card(1 - player, opp_reach, card);
-                    let child_values = self.cfr(child, player, &own, &opp);
-                    for (i, h) in self.game.hands[player].iter().enumerate() {
-                        if !h.contains(&card) {
-                            values[i] += weight * child_values[i];
-                        }
-                    }
-                }
-                return values;
-            }
-            terminal => return self.game.terminal_values(terminal, player, opp_reach),
-        };
-        if opp_reach.iter().all(|&r| r == 0.0) {
-            return vec![0.0; n_hands];
-        }
-        let n_actions = children.len();
-        let n_actor = self.game.hands[actor].len();
-        let strategy = regret_matching(&self.data[node].regret, n_actions, n_actor);
-
-        if actor != player {
-            let mut values = vec![0.0; n_hands];
-            for (a, &child) in children.iter().enumerate() {
-                let reach: Vec<f64> =
-                    opp_reach.iter().enumerate().map(|(j, r)| r * strategy[a * n_actor + j]).collect();
-                for (v, cv) in values.iter_mut().zip(self.cfr(child, player, own_reach, &reach)) {
-                    *v += cv;
-                }
-            }
-            return values;
-        }
-
-        let mut action_values = Vec::with_capacity(n_actions);
-        for (a, &child) in children.iter().enumerate() {
-            let reach: Vec<f64> =
-                own_reach.iter().enumerate().map(|(i, r)| r * strategy[a * n_hands + i]).collect();
-            action_values.push(self.cfr(child, player, &reach, opp_reach));
-        }
-        let mut values = vec![0.0; n_hands];
-        for (a, av) in action_values.iter().enumerate() {
-            for i in 0..n_hands {
-                values[i] += strategy[a * n_hands + i] * av[i];
-            }
-        }
-
-        // Discounted CFR with alpha 1.5, beta 0, gamma 2: older regrets and
-        // strategies fade, so early random play stops dragging the average.
-        let t = (self.iteration - 1) as f64;
-        let positive_discount = t.powf(1.5) / (t.powf(1.5) + 1.0);
-        let negative_discount = 0.5;
-        let strategy_discount = (t / (t + 1.0)).powi(2);
-        let data = &mut self.data[node];
-        for (a, av) in action_values.iter().enumerate() {
-            for i in 0..n_hands {
-                let k = a * n_hands + i;
-                let r = data.regret[k] as f64;
-                let discount = if r > 0.0 { positive_discount } else { negative_discount };
-                data.regret[k] = (r * discount + av[i] - values[i]) as f32;
-                data.strategy_sum[k] =
-                    (data.strategy_sum[k] as f64 * strategy_discount + own_reach[i] * strategy[k]) as f32;
-            }
-        }
-        values
-    }
-
     /// The average strategy at a decision node, `[action * n_hands + hand]`.
     /// This, not the current strategy, is what converges to equilibrium.
     pub fn average_strategy(&self, node: usize) -> Vec<f64> {
@@ -394,86 +494,97 @@ impl PostflopSolver {
             panic!("node {node} is not a decision");
         };
         let (n_actions, n_hands) = (actions.len(), self.game.hands[*player].len());
-        let sums = &self.data[node].strategy_sum;
-        let mut strategy = vec![0.0; sums.len()];
-        for i in 0..n_hands {
-            let total: f64 = (0..n_actions).map(|a| sums[a * n_hands + i] as f64).sum();
-            for a in 0..n_actions {
-                strategy[a * n_hands + i] =
-                    if total > 0.0 { sums[a * n_hands + i] as f64 / total } else { 1.0 / n_actions as f64 };
-            }
-        }
-        strategy
+        normalize(&self.data[node].strategy_sum, n_actions, n_hands, |x| x as f64)
+    }
+
+    /// The same in f32, for the walks over the tree.
+    fn average_strategy_f32(&self, node: usize) -> Vec<f32> {
+        let Node::Decision { player, actions, .. } = &self.game.tree.nodes[node] else {
+            panic!("node {node} is not a decision");
+        };
+        normalize(&self.data[node].strategy_sum, actions.len(), self.game.hands[*player].len(), |x| x)
     }
 
     /// Values of `player`'s hands when the opponent plays the average
-    /// strategy, and `player` plays it too or, if `best_response`, plays the
-    /// best possible counter-strategy.
-    fn evaluate(&self, node: usize, player: usize, opp_reach: &[f64], best_response: bool) -> Vec<f64> {
+    /// strategy: `.0` with `player` playing it too, `.1` with `player`
+    /// playing the best possible counter-strategy. Both come from one walk:
+    /// the opponent's reach, and so every terminal value, is the same.
+    fn evaluate(&self, node: usize, player: usize, opp_reach: &[f32]) -> (Vec<f32>, Vec<f32>) {
         let n_hands = self.game.hands[player].len();
         let (actor, children) = match &self.game.tree.nodes[node] {
             Node::Decision { player: p, children, .. } => (*p, children),
             Node::Chance { cards, children, .. } => {
-                let weight = Self::chance_weight(cards);
-                let mut values = vec![0.0; n_hands];
+                let weight = Self::chance_weight(cards) as f32;
+                let (mut ev, mut br) = (vec![0.0; n_hands], vec![0.0; n_hands]);
                 for (&card, &child) in cards.iter().zip(children) {
                     let opp = self.game.without_card(1 - player, opp_reach, card);
-                    let child_values = self.evaluate(child, player, &opp, best_response);
+                    let (child_ev, child_br) = self.evaluate(child, player, &opp);
                     for (i, h) in self.game.hands[player].iter().enumerate() {
                         if !h.contains(&card) {
-                            values[i] += weight * child_values[i];
+                            ev[i] += weight * child_ev[i];
+                            br[i] += weight * child_br[i];
                         }
                     }
                 }
-                return values;
+                return (ev, br);
             }
-            terminal => return self.game.terminal_values(terminal, player, opp_reach),
+            terminal => {
+                let values = self.game.terminal_values(terminal, player, opp_reach);
+                return (values.clone(), values);
+            }
         };
-        let strategy = self.average_strategy(node);
+        let strategy = self.average_strategy_f32(node);
         let n_actor = self.game.hands[actor].len();
 
-        let mut values = vec![if actor == player && best_response { f64::NEG_INFINITY } else { 0.0 }; n_hands];
+        let mut ev = vec![0.0; n_hands];
+        let mut br = vec![if actor == player { f32::NEG_INFINITY } else { 0.0 }; n_hands];
         for (a, &child) in children.iter().enumerate() {
             if actor == player {
-                let child_values = self.evaluate(child, player, opp_reach, best_response);
+                let (child_ev, child_br) = self.evaluate(child, player, opp_reach);
                 for i in 0..n_hands {
-                    if best_response {
-                        values[i] = values[i].max(child_values[i]);
-                    } else {
-                        values[i] += strategy[a * n_hands + i] * child_values[i];
-                    }
+                    ev[i] += strategy[a * n_hands + i] * child_ev[i];
+                    br[i] = br[i].max(child_br[i]);
                 }
             } else {
-                let reach: Vec<f64> =
+                let reach: Vec<f32> =
                     opp_reach.iter().enumerate().map(|(j, r)| r * strategy[a * n_actor + j]).collect();
-                for (v, cv) in values.iter_mut().zip(self.evaluate(child, player, &reach, best_response)) {
-                    *v += cv;
+                let (child_ev, child_br) = self.evaluate(child, player, &reach);
+                for i in 0..n_hands {
+                    ev[i] += child_ev[i];
+                    br[i] += child_br[i];
                 }
             }
         }
-        values
+        (ev, br)
     }
 
-    /// Average chips per hand for `player`, from their range as a whole.
-    fn range_value(&self, player: usize, best_response: bool) -> f64 {
+    /// Average chips per hand for `player` from their range as a whole:
+    /// playing the solution, and playing a best response to it.
+    fn range_values(&self, player: usize) -> (f64, f64) {
         let (own, opp) = (&self.game.weights[player], &self.game.weights[1 - player]);
-        let values = self.evaluate(0, player, opp, best_response);
-        let total: f64 = values.iter().zip(own).map(|(v, w)| v * w).sum();
+        let (ev, br) = self.evaluate(0, player, &to_f32(opp));
         let pairs: f64 = self.game.compatible_reach(player, opp).iter().zip(own).map(|(c, w)| c * w).sum();
-        total / pairs
+        let average = |values: &[f32]| values.iter().zip(own).map(|(&v, w)| v as f64 * w).sum::<f64>() / pairs;
+        (average(&ev), average(&br))
+    }
+
+    /// Exploitability and expected values together, for the cost of one.
+    pub fn measure(&self) -> Measure {
+        let (ev0, br0) = self.range_values(0);
+        let (ev1, br1) = self.range_values(1);
+        Measure { exploitability: (br0 + br1) / 2.0 / self.game.pot() * 100.0, ev: [ev0, ev1] }
     }
 
     /// Expected value for [OOP, IP] in chips, with both playing the solution.
     /// Counted from the start of the spot, so they sum to zero.
     pub fn expected_values(&self) -> [f64; 2] {
-        [self.range_value(0, false), self.range_value(1, false)]
+        self.measure().ev
     }
 
     /// How much a perfect counter-strategy would gain on average, as a
     /// percentage of the starting pot. Zero means exactly GTO.
     pub fn exploitability(&self) -> f64 {
-        let gain = (self.range_value(0, true) + self.range_value(1, true)) / 2.0;
-        gain / self.game.pot() * 100.0
+        self.measure().exploitability
     }
 
     /// Follows a line from the root: actions such as "Check" or "Bet 10",
@@ -548,7 +659,7 @@ impl PostflopSolver {
         let half_pot = self.game.pot() / 2.0;
         let evs = children
             .iter()
-            .map(|&child| self.evaluate(child, p, &at.reach[1 - p], false)[hand] / compatible + half_pot)
+            .map(|&child| self.evaluate(child, p, &to_f32(&at.reach[1 - p])).0[hand] as f64 / compatible + half_pot)
             .collect();
         let strategy = self.average_strategy(at.node);
         let freqs = (0..children.len()).map(|a| strategy[a * n + hand]).collect();
@@ -617,6 +728,15 @@ impl PostflopSolver {
         };
         Ok(won + half_pot)
     }
+}
+
+/// How good the current solution is.
+#[derive(Clone, Copy, Debug)]
+pub struct Measure {
+    /// What a perfect counter-strategy would gain, in % of the starting pot.
+    pub exploitability: f64,
+    /// Expected chips for [OOP, IP] playing the solution; they sum to zero.
+    pub ev: [f64; 2],
 }
 
 /// One hand's options at a decision, from `PostflopSolver::hand_detail`.
@@ -713,7 +833,8 @@ mod tests {
         assert!(solver.exploitability() < 0.1, "exploitability {}", solver.exploitability());
         let [oop_ev, ip_ev] = solver.expected_values();
         assert!((oop_ev - 10.0 / 7.0).abs() < 0.02, "OOP EV {oop_ev}");
-        assert!((oop_ev + ip_ev).abs() < 1e-9);
+        // The walks compute in f32, so exact identities hold to about 1e-6.
+        assert!((oop_ev + ip_ev).abs() < 1e-4);
 
         // Average over a class's combos, weighted by reach.
         let freq = |line: &[&str], player: usize, class: &str, action: usize| {
@@ -778,7 +899,7 @@ mod tests {
         // calling breaks even (it wins 30 a third of the time, loses 10 two
         // thirds of the time).
         let d = solver.hand_detail(&["Bet 10"], ak).unwrap();
-        assert!(d.evs[0].abs() < 1e-9 && d.evs[1].abs() < 0.1, "{:?}", d.evs);
+        assert!(d.evs[0].abs() < 1e-4 && d.evs[1].abs() < 0.1, "{:?}", d.evs);
 
         // Results: called with the nuts wins pot + call; a fold costs what
         // was bet; a check-check with air loses nothing more.
@@ -856,8 +977,9 @@ mod tests {
         // Zero-sum value of calling is (5 + 100) * (wins - losses) / 44;
         // hand_detail adds back half the pot.
         let call = 105.0 * (wins - losses) as f64 / 44.0 + 5.0;
-        assert!((detail.evs[1] - call).abs() < 1e-9, "call EV {}, expected {call}", detail.evs[1]);
-        assert!((detail.evs[0] + 0.0).abs() < 1e-9, "fold EV {}", detail.evs[0]);
+        // Exact up to f32 rounding.
+        assert!((detail.evs[1] - call).abs() < 1e-4, "call EV {}, expected {call}", detail.evs[1]);
+        assert!(detail.evs[0].abs() < 1e-4, "fold EV {}", detail.evs[0]);
     }
 
     #[test]

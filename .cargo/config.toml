@@ -1,0 +1,5 @@
+# WebAssembly SIMD: 128-bit vector instructions, in every current browser
+# (Chrome 91+, Firefox 89+, Safari 16.4+). The solver's loops over hands
+# vectorize with it.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128"]

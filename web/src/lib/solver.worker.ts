@@ -43,21 +43,41 @@ self.onmessage = async (event: MessageEvent) => {
   if (msg.type === 'solve') {
     stopRequested = false;
     let reply = call(w, msg.start);
-    let iterations = 0;
-    let chunk = 5;
-    while (reply.ok) {
+    if (!reply.ok) {
+      self.postMessage({ type: 'reply', id: msg.id, reply });
+      return;
+    }
+    // The latest measurement; iterations move on between measurements.
+    let progress = { ok: true, iterations: 0, exploitability: reply.exploitability, ev: [0, 0] };
+    let chunk = 1;
+    // Measuring (exploitability and EVs) costs about one iteration. Do it
+    // only once the solving since the last measurement took 4 times as
+    // long as a measurement, so it stays near a fifth of the time.
+    let measureCost = 0;
+    let solvedSince = 0;
+    while (true) {
+      const step = Math.max(1, Math.min(chunk, msg.maxIterations - progress.iterations));
+      const last = progress.iterations + step >= msg.maxIterations;
       const started = performance.now();
-      const step = Math.max(1, Math.min(chunk, msg.maxIterations - iterations));
-      reply = call(w, `solve_step\niterations=${step}`);
+      reply = call(w, `solve_step\niterations=${step}\nmeasure=no`);
       if (!reply.ok) break;
-      iterations = reply.iterations;
-      // Aim for about 150ms per chunk: smooth progress, little overhead.
       const elapsed = Math.max(performance.now() - started, 1);
+      solvedSince += elapsed;
+      progress.iterations = reply.iterations;
+      // Aim for about 150ms per chunk: smooth progress, prompt stops.
       chunk = Math.max(1, Math.min(500, Math.round((step * 150) / elapsed)));
-      self.postMessage({ type: 'progress', reply });
-      if (stopRequested || reply.exploitability <= msg.target || iterations >= msg.maxIterations) break;
+      if (last || stopRequested || solvedSince >= Math.max(300, 4 * measureCost)) {
+        const t = performance.now();
+        reply = call(w, 'solve_step\niterations=0');
+        if (!reply.ok) break;
+        measureCost = performance.now() - t;
+        solvedSince = 0;
+        progress = { ...reply };
+      }
+      self.postMessage({ type: 'progress', reply: progress });
+      if (stopRequested || progress.exploitability <= msg.target || last) break;
       await new Promise((resolve) => setTimeout(resolve, 0));
     }
-    self.postMessage({ type: 'reply', id: msg.id, reply });
+    self.postMessage({ type: 'reply', id: msg.id, reply: reply.ok ? progress : reply });
   }
 };

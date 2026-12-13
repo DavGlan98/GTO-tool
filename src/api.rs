@@ -149,14 +149,15 @@ impl Api {
         let iterations: u32 = params.get("iterations").copied().unwrap_or("10").parse().map_err(|_| "Bad iterations")?;
         let solver = self.solver.as_mut().ok_or("No spot is being solved")?;
         solver.run(iterations);
-        let [oop_ev, ip_ev] = solver.expected_values();
-        Ok(format!(
-            ",\"iterations\":{},\"exploitability\":{},\"ev\":[{},{}]",
-            solver.iterations(),
-            number(solver.exploitability()),
-            number(oop_ev),
-            number(ip_ev)
-        ))
+        let mut out = format!(",\"iterations\":{}", solver.iterations());
+        // Measuring costs about as much as an iteration, so the page asks
+        // for it only now and then.
+        if params.get("measure").copied() != Some("no") {
+            let m = solver.measure();
+            write!(out, ",\"exploitability\":{},\"ev\":[{},{}]", number(m.exploitability), number(m.ev[0]), number(m.ev[1]))
+                .unwrap();
+        }
+        Ok(out)
     }
 
     fn view(&self, params: &HashMap<&str, &str>) -> Result<String, String> {
