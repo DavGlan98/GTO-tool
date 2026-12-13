@@ -9,32 +9,38 @@ use gto::games::kuhn::Kuhn;
 use gto::games::leduc::Leduc;
 use gto::holdem::cards::{card_name, parse_cards};
 use gto::holdem::presets;
-use gto::holdem::river::{RiverGame, RiverSolver};
-use gto::holdem::tree::{TreeConfig, chips, parse_sizes};
+use gto::holdem::postflop::{PostflopGame, PostflopSolver};
+use gto::holdem::tree::{StreetSizes, TreeConfig, chips, parse_sizes};
 use gto::holdem::view::node_view;
 
 const USAGE: &str = "\
 Usage:
   gto river [options]     Solve a heads-up no-limit hold'em river spot
+  gto turn  [options]     Solve a turn spot (and every river after it)
   gto ranges              List the preset preflop ranges (use them as @id)
   gto kuhn  [options]     Solve Kuhn poker (a test game)
   gto leduc [options]     Solve Leduc hold'em (a test game)
 
-River options:
-  --board CARDS     Five board cards        (default \"Ks7d2c9h3s\")
-  --pot N           Pot at the river        (default 20)
+River and turn options:
+  --board CARDS     Five board cards for the river (default \"Ks7d2c9h3s\"),
+                    four for the turn (default \"Ks7d2c9h\")
+  --pot N           Pot at the start        (default 20)
   --stack N         Effective stack behind  (default 90)
   --oop RANGE       Out-of-position range, e.g. \"QQ+,AKs,AQo:0.5\" or a preset
                     like @bb-call-vs-btn
   --ip RANGE        In-position range
   --bets LIST       Bet sizes in % of pot   (default \"50,100\")
   --raises LIST     Raise sizes in % of pot (default \"100\")
+  --turn-bets LIST  Turn bet sizes          (default \"66\")
+  --turn-raises LIST Turn raise sizes       (default none)
   --allin yes|no    Always allow all-in     (default yes)
   --max-raises N    Bets + raises allowed   (default 3)
   --iters N         Most iterations to run  (default 1000)
   --target PCT      Stop once exploitability is below PCT% of pot (default 0.3)
   --line ACTIONS    Show the strategy after these actions, comma separated,
-                    e.g. \"Check,Bet 10\" (default: the first decision)
+                    e.g. \"Check,Bet 10\", with the river card as a step on
+                    the turn, e.g. \"Check,Check,Qh,Bet 10\"
+                    (default: the first decision)
 
 Kuhn / Leduc options:
   --iters N         Iterations (default 100000 for kuhn, 1000 for leduc)
@@ -48,9 +54,9 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("ranges") => list_presets(),
-        Some(cmd @ ("river" | "kuhn" | "leduc")) => {
+        Some(cmd @ ("river" | "turn" | "kuhn" | "leduc")) => {
             parse_flags(&args[1..]).and_then(|flags| match cmd {
-                "river" => run_river(&flags),
+                "river" | "turn" => run_spot(cmd, &flags),
                 _ => run_toy(cmd, &flags),
             })
         }
@@ -93,22 +99,32 @@ fn check_flags(flags: &Flags, allowed: &[&str]) -> Result<(), String> {
     }
 }
 
-fn run_river(flags: &Flags) -> Result<(), String> {
+fn run_spot(street: &str, flags: &Flags) -> Result<(), String> {
     check_flags(
         flags,
-        &["board", "pot", "stack", "oop", "ip", "bets", "raises", "allin", "max-raises", "iters", "target", "line"],
+        &[
+            "board", "pot", "stack", "oop", "ip", "bets", "raises", "turn-bets", "turn-raises", "allin", "max-raises",
+            "iters", "target", "line",
+        ],
     )?;
-    let board = parse_cards(flags.get("board").map_or("Ks7d2c9h3s", String::as_str))?;
+    let default_board = if street == "turn" { "Ks7d2c9h" } else { "Ks7d2c9h3s" };
+    let board = parse_cards(flags.get("board").map_or(default_board, String::as_str))?;
+    let wanted = if street == "turn" { 4 } else { 5 };
+    if board.len() != wanted {
+        return Err(format!("A {street} spot needs {wanted} board cards"));
+    }
     let oop = presets::resolve(flags.get("oop").map_or(DEFAULT_OOP, String::as_str))?;
     let ip = presets::resolve(flags.get("ip").map_or(DEFAULT_IP, String::as_str))?;
     let bets = parse_sizes(flags.get("bets").map_or("50,100", String::as_str))?;
     let raises = parse_sizes(flags.get("raises").map_or("100", String::as_str))?;
+    let turn_bets = parse_sizes(flags.get("turn-bets").map_or("66", String::as_str))?;
+    let turn_raises = parse_sizes(flags.get("turn-raises").map_or("", String::as_str))?;
+    let all_in = flag(flags, "allin", "yes".to_string())? != "no";
     let config = TreeConfig {
         pot: flag(flags, "pot", 20.0)?,
         stack: flag(flags, "stack", 90.0)?,
-        bet_sizes: [bets.clone(), bets],
-        raise_sizes: [raises.clone(), raises],
-        add_all_in: flag(flags, "allin", "yes".to_string())? != "no",
+        turn: StreetSizes { bets: [turn_bets.clone(), turn_bets], raises: [turn_raises.clone(), turn_raises], all_in },
+        river: StreetSizes { bets: [bets.clone(), bets], raises: [raises.clone(), raises], all_in },
         max_raises: flag(flags, "max-raises", 3)?,
     };
     let iters: u32 = flag(flags, "iters", 1000)?;
@@ -119,17 +135,19 @@ fn run_river(flags: &Flags) -> Result<(), String> {
     };
 
     let pot = config.pot;
-    let game = RiverGame::new(&board, [&oop, &ip], config)?;
+    let game = PostflopGame::new(&board, [&oop, &ip], config)?;
     let board_text: Vec<String> = board.iter().map(|&c| card_name(c)).collect();
-    println!("River: {}   pot {}   stacks {}", board_text.join(" "), chips(pot), chips(game.tree.config.stack));
+    let title = if street == "turn" { "Turn" } else { "River" };
+    println!("{title}: {}   pot {}   stacks {}", board_text.join(" "), chips(pot), chips(game.tree.config.stack));
     println!(
-        "Ranges: OOP {} combos, IP {} combos.  Tree: {} nodes\n",
+        "Ranges: OOP {} combos, IP {} combos.  Tree: {} nodes, {:.0} MB\n",
         chips(game.weights[0].iter().sum()),
         chips(game.weights[1].iter().sum()),
-        game.tree.nodes.len()
+        game.tree.nodes.len(),
+        game.memory_needed() as f64 / 1048576.0
     );
 
-    let mut solver = RiverSolver::new(game);
+    let mut solver = PostflopSolver::new(game);
     let start = Instant::now();
     println!("{:>10}  {:>22}  {:>8}", "iterations", "exploitability (% pot)", "seconds");
     let mut next_report = 10;
@@ -159,9 +177,14 @@ fn run_river(flags: &Flags) -> Result<(), String> {
 
 /// Prints who acts after `line`, their overall frequencies, and their
 /// strategy for each hand class.
-fn print_node(solver: &RiverSolver, line: &[&str]) -> Result<(), String> {
+fn print_node(solver: &PostflopSolver, line: &[&str]) -> Result<(), String> {
     let view = node_view(solver, line)?;
-    let shown = if line.is_empty() { "start of the river".to_string() } else { line.join(", ") };
+    let shown = if line.is_empty() { "the start".to_string() } else { line.join(", ") };
+    if !view.deal.is_empty() {
+        let cards: Vec<String> = view.deal.iter().map(|&c| card_name(c)).collect();
+        println!("\nAfter {shown}: the river is dealt. Add one of: {}", cards.join(" "));
+        return Ok(());
+    }
     let Some(p) = view.player else {
         println!("\nAfter {shown}: the hand is over ({}).", view.ended.unwrap_or(""));
         return Ok(());

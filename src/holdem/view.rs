@@ -4,8 +4,9 @@
 
 use std::collections::BTreeMap;
 
+use super::cards::Card;
+use super::postflop::PostflopSolver;
 use super::range::class_name;
-use super::river::RiverSolver;
 use super::tree::Node;
 
 #[derive(Clone, Debug)]
@@ -22,10 +23,16 @@ pub struct ClassView {
 
 #[derive(Clone, Debug)]
 pub struct NodeView {
-    /// 0 = OOP, 1 = IP; `None` if the hand is over.
+    /// 0 = OOP, 1 = IP; `None` if the hand is over or a card is due.
     pub player: Option<usize>,
     /// How the hand ended, if it did: "fold" or "showdown".
     pub ended: Option<&'static str>,
+    /// The board so far, with the river once it is dealt.
+    pub board: Vec<Card>,
+    /// Who took each step of the line: 0 or 1, or `None` for a dealt card.
+    pub actors: Vec<Option<usize>>,
+    /// The river cards that can come, when the river is to be dealt.
+    pub deal: Vec<Card>,
     pub pot: f64,
     pub to_call: f64,
     pub actions: Vec<String>,
@@ -35,18 +42,47 @@ pub struct NodeView {
     pub classes: Vec<ClassView>,
 }
 
-pub fn node_view(solver: &RiverSolver, line: &[&str]) -> Result<NodeView, String> {
-    let (node, reach) = solver.follow(line)?;
+pub fn node_view(solver: &PostflopSolver, line: &[&str]) -> Result<NodeView, String> {
+    let at = solver.follow(line)?;
     let game = &solver.game;
     let base_pot = game.tree.config.pot;
+    let mut board = game.board.clone();
+    board.extend(at.dealt);
+    let mut view = NodeView {
+        player: None,
+        ended: None,
+        board,
+        actors: at.actors.clone(),
+        deal: vec![],
+        pot: base_pot,
+        to_call: 0.0,
+        actions: vec![],
+        overall: vec![],
+        classes: vec![],
+    };
 
-    let (p, put_in, actions) = match &game.tree.nodes[node] {
+    let (p, put_in, actions) = match &game.tree.nodes[at.node] {
         Node::Decision { player, put_in, actions, .. } => (*player, *put_in, actions),
-        Node::Fold { put_in, .. } => return Ok(ended("fold", base_pot + put_in[0] + put_in[1])),
-        Node::Showdown { put_in } => return Ok(ended("showdown", base_pot + 2.0 * put_in)),
+        Node::Fold { put_in, .. } => {
+            view.ended = Some("fold");
+            view.pot += put_in[0] + put_in[1];
+            return Ok(view);
+        }
+        Node::Showdown { put_in, .. } => {
+            view.ended = Some("showdown");
+            view.pot += 2.0 * put_in;
+            return Ok(view);
+        }
+        Node::Chance { put_in, cards, .. } => {
+            view.deal = cards.clone();
+            view.pot += 2.0 * put_in;
+            return Ok(view);
+        }
     };
     let labels: Vec<String> = actions.iter().map(|a| a.label()).collect();
     let n_actions = labels.len();
+    let reach = &at.reach;
+    let strength = game.strengths(p, at.board);
 
     // A hand's weight here: how often the player still holds it, times how
     // often the opponent still holds something it does not block.
@@ -54,7 +90,7 @@ pub fn node_view(solver: &RiverSolver, line: &[&str]) -> Result<NodeView, String
     let compatible = game.compatible_reach(p, &reach[1 - p]);
     let weight: Vec<f64> = (0..n).map(|i| reach[p][i] * compatible[i]).collect();
     let total: f64 = weight.iter().sum();
-    let strategy = solver.average_strategy(node);
+    let strategy = solver.average_strategy(at.node);
 
     let overall = (0..n_actions)
         .map(|a| {
@@ -81,7 +117,7 @@ pub fn node_view(solver: &RiverSolver, line: &[&str]) -> Result<NodeView, String
         });
         acc.combos += reach[p][i];
         acc.weight += weight[i];
-        acc.strength = acc.strength.max(game.strength[p][i]);
+        acc.strength = acc.strength.max(strength[i]);
         for (a, f) in acc.freqs.iter_mut().enumerate() {
             *f += weight[i] * strategy[a * n + i];
         }
@@ -97,25 +133,11 @@ pub fn node_view(solver: &RiverSolver, line: &[&str]) -> Result<NodeView, String
         .collect();
     classes.sort_by(|a, b| b.strength.cmp(&a.strength).then(a.class.cmp(&b.class)));
 
-    Ok(NodeView {
-        player: Some(p),
-        ended: None,
-        pot: base_pot + put_in[0] + put_in[1],
-        to_call: put_in[1 - p] - put_in[p],
-        actions: labels,
-        overall,
-        classes,
-    })
-}
-
-fn ended(how: &'static str, pot: f64) -> NodeView {
-    NodeView {
-        player: None,
-        ended: Some(how),
-        pot,
-        to_call: 0.0,
-        actions: vec![],
-        overall: vec![],
-        classes: vec![],
-    }
+    view.player = Some(p);
+    view.pot += put_in[0] + put_in[1];
+    view.to_call = put_in[1 - p] - put_in[p];
+    view.actions = labels;
+    view.overall = overall;
+    view.classes = classes;
+    Ok(view)
 }

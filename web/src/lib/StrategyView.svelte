@@ -1,32 +1,71 @@
 <script lang="ts">
   import type { ClassStrategy, NodeView } from './engine';
-  import { actionColors, chips, classCombos, gridClass, percent } from './cards';
+  import { RANKS, SUITS, SUIT_COLOR, SUIT_SYMBOL, actionColors, chips, classCombos, gridClass, percent } from './cards';
 
   let {
     view,
     line,
     navigate,
-  }: { view: NodeView; line: string[]; navigate: (line: string[]) => void } = $props();
+    turn,
+  }: { view: NodeView; line: string[]; navigate: (line: string[]) => void; turn: boolean } = $props();
 
   const colors = $derived(actionColors(view.actions));
   const byClass = $derived(Object.fromEntries(view.classes.map((c) => [c.class, c])) as Record<string, ClassStrategy>);
   const who = $derived(view.player === 0 ? 'OOP' : 'IP');
   let hovered: string | null = $state(null);
   const detail = $derived(hovered ? byClass[hovered] : undefined);
+  const dealing = $derived(view.deal.length > 0);
+
+  function crumb(step: string, i: number): string {
+    const actor = view.actors[i];
+    return actor === null ? `River ${step[0]}${SUIT_SYMBOL[step[1]]}` : `${actor === 0 ? 'OOP' : 'IP'} ${step}`;
+  }
+
+  function randomCard() {
+    navigate([...line, view.deal[Math.floor(Math.random() * view.deal.length)]]);
+  }
 </script>
 
 <div class="strategy">
   <nav class="crumbs">
-    <button class="crumb" class:current={line.length === 0} onclick={() => navigate([])}>River</button>
+    <button class="crumb" class:current={line.length === 0} onclick={() => navigate([])}>{turn ? 'Turn' : 'River'}</button>
     {#each line as step, i}
       <span class="sep">›</span>
       <button class="crumb" class:current={i === line.length - 1} onclick={() => navigate(line.slice(0, i + 1))}
-        >{i % 2 === 0 ? 'OOP' : 'IP'} {step}</button
+        >{crumb(step, i)}</button
       >
     {/each}
+    <span class="board">
+      {#each view.board as card}
+        <span class="mini" style:color={SUIT_COLOR[card[1]]}>{card[0]}{SUIT_SYMBOL[card[1]]}</span>
+      {/each}
+    </span>
   </nav>
 
-  {#if view.player === null}
+  {#if dealing}
+    <div class="deal">
+      <header>
+        <h2>Deal the river</h2>
+        <span class="muted">pot {chips(view.pot)}</span>
+      </header>
+      <p class="muted">Pick the river card to see how both players continue. Every card was solved.</p>
+      <div class="deck">
+        {#each SUITS as suit}
+          {#each RANKS as rank}
+            {@const card = rank + suit}
+            <button
+              class="card"
+              disabled={!view.deal.includes(card)}
+              style:color={SUIT_COLOR[suit]}
+              onclick={() => navigate([...line, card])}>{rank}{SUIT_SYMBOL[suit]}</button
+            >
+          {/each}
+        {/each}
+      </div>
+      <button onclick={randomCard}>Random card</button>
+      <button onclick={() => navigate(line.slice(0, -1))}>← Back</button>
+    </div>
+  {:else if view.player === null}
     <div class="ended">
       <h2>Hand over: {view.ended === 'fold' ? 'a player folded' : 'showdown'}</h2>
       <p>Final pot {chips(view.pot)}.</p>
@@ -121,6 +160,34 @@
   }
   .sep {
     color: var(--muted);
+  }
+  .board {
+    display: flex;
+    gap: 3px;
+    margin-left: auto;
+  }
+  .mini {
+    background: #10151f;
+    border: 1px solid #39465e;
+    border-radius: 4px;
+    padding: 2px 5px;
+    font-weight: 700;
+    font-size: 14px;
+  }
+  .deck {
+    display: grid;
+    grid-template-columns: repeat(13, 1fr);
+    gap: 3px;
+    max-width: 620px;
+    margin: 10px 0 12px;
+  }
+  .deck .card {
+    padding: 6px 0;
+    font-weight: 700;
+    background: var(--panel-2);
+  }
+  .deck .card:disabled {
+    opacity: 0.25;
   }
   header {
     display: flex;

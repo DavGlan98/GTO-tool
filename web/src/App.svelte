@@ -19,6 +19,9 @@
   let oopBets = $state('33, 75, 150');
   let ipBets = $state('33, 75, 150');
   let raises = $state('100');
+  let turnOopBets = $state('66');
+  let turnIpBets = $state('66');
+  let turnRaises = $state('');
   let allIn = $state(true);
   let maxRaises = $state(3);
   let target = $state(0.3);
@@ -37,7 +40,7 @@
   let view: NodeView | null = $state(null);
 
   const settings = $derived(
-    JSON.stringify([board, pot, stack, ranges, oopBets, ipBets, raises, allIn, maxRaises]),
+    JSON.stringify([board, pot, stack, ranges, oopBets, ipBets, raises, turnOopBets, turnIpBets, turnRaises, allIn, maxRaises]),
   );
   const stale = $derived(status === 'done' && settings !== solvedSettings);
 
@@ -47,8 +50,8 @@
 
   async function solve() {
     error = '';
-    if (board.length !== 5) {
-      error = 'Pick all five board cards.';
+    if (board.length !== 4 && board.length !== 5) {
+      error = 'Pick four board cards for a turn spot, or five for the river.';
       return;
     }
     status = 'solving';
@@ -69,6 +72,11 @@
           oop_raises: raises,
           ip_raises: raises,
           allin: allIn ? 'yes' : 'no',
+          turn_oop_bets: turnOopBets,
+          turn_ip_bets: turnIpBets,
+          turn_oop_raises: turnRaises,
+          turn_ip_raises: turnRaises,
+          turn_allin: allIn ? 'yes' : 'no',
           max_raises: maxRaises,
         },
         target,
@@ -101,7 +109,7 @@
 
 <header class="top">
   <h1>♠ GTO Tool</h1>
-  <span class="muted">Heads-up no-limit hold'em river solver · runs entirely in your browser</span>
+  <span class="muted">Heads-up no-limit hold'em turn and river solver · runs entirely in your browser</span>
 </header>
 
 <main>
@@ -109,6 +117,7 @@
     <div class="panel">
       <h3>Board</h3>
       <BoardPicker bind:board />
+      <p class="muted small">Four cards to start on the turn (every river is solved too), five to start on the river.</p>
     </div>
 
     <div class="panel">
@@ -132,13 +141,25 @@
         <RangeEditor {engine} {presets} bind:text={ranges.ip} />
       {/if}
       <p class="muted small">
-        Enter what each player holds on the river. The preflop presets are a rough start: by the river, ranges are
-        usually much narrower.
+        Enter what each player holds at the start of the spot. The preflop presets are a rough start: by the turn and
+        river, ranges are usually much narrower.
       </p>
     </div>
 
+    {#if board.length === 4}
+      <div class="panel">
+        <h3>Turn bet sizes <span class="muted small">(% of pot)</span></h3>
+        <div class="fields">
+          <label>OOP bets <input bind:value={turnOopBets} /></label>
+          <label>IP bets <input bind:value={turnIpBets} /></label>
+          <label>Raises <input bind:value={turnRaises} placeholder="none" /></label>
+        </div>
+        <p class="muted small">Each turn size multiplies the work: every river card gets its own river tree.</p>
+      </div>
+    {/if}
+
     <div class="panel">
-      <h3>Bet sizes <span class="muted small">(% of pot)</span></h3>
+      <h3>{board.length === 4 ? 'River bet sizes' : 'Bet sizes'} <span class="muted small">(% of pot)</span></h3>
       <div class="fields">
         <label>OOP bets <input bind:value={oopBets} /></label>
         <label>IP bets <input bind:value={ipBets} /></label>
@@ -196,10 +217,10 @@
         <button class:active={tab === 'trainer'} onclick={() => (tab = 'trainer')}>Trainer</button>
       </div>
       {#if tab === 'strategy'}
-        <StrategyView {view} {line} {navigate} />
+        <StrategyView {view} {line} {navigate} turn={solvedBoard.length === 4} />
       {:else}
         {#key solveCount}
-          <TrainerView {engine} board={solvedBoard} />
+          <TrainerView {engine} />
         {/key}
       {/if}
     {:else if status === 'idle'}

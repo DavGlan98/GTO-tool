@@ -13,7 +13,7 @@ export interface Progress {
   iterations: number;
   /** Percent of the pot a perfect opponent could win; 0 is exactly GTO. */
   exploitability: number;
-  /** Expected chips for [OOP, IP], counted from the start of the river. */
+  /** Expected chips for [OOP, IP], counted from the start of the spot. */
   ev: [number, number];
 }
 
@@ -23,9 +23,18 @@ export interface ClassStrategy {
   freqs: number[];
 }
 
+/** Who took each step of a line: OOP (0), IP (1), or null for a dealt card. */
+export type Actor = 0 | 1 | null;
+
 export interface NodeView {
+  /** null when the hand is over or the river is to be dealt. */
   player: 0 | 1 | null;
   ended: 'fold' | 'showdown' | null;
+  /** The board so far, with the river once dealt. */
+  board: string[];
+  actors: Actor[];
+  /** The river cards that can come, when the river is to be dealt. */
+  deal: string[];
   pot: number;
   to_call: number;
   actions: string[];
@@ -37,8 +46,10 @@ export type Grade = 'best' | 'correct' | 'inaccuracy' | 'mistake' | 'blunder';
 
 /** Where a trainer hand stands: the hero's options, or the result. */
 export interface TrainerState {
-  /** Every action so far, OOP's first. */
+  /** Every step so far: actions, and the river card when it comes. */
   line: string[];
+  actors: Actor[];
+  board: string[];
   ended: 'fold' | 'showdown' | null;
   pot: number;
   to_call?: number;

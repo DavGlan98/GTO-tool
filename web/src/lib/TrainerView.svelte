@@ -2,7 +2,7 @@
   import type { Deal, Engine, Grade, Graded, TrainerState } from './engine';
   import { SUIT_COLOR, SUIT_SYMBOL, actionColors, chips, percent } from './cards';
 
-  let { engine, board }: { engine: Engine; board: string[] } = $props();
+  let { engine }: { engine: Engine } = $props();
 
   const GRADE_TEXT: Record<Grade, string> = {
     best: 'Best',
@@ -75,7 +75,7 @@
   function resultText(s: TrainerState): string {
     const r = s.result ?? 0;
     if (s.ended === 'fold') {
-      const heroFolded = (s.line.length - 1) % 2 === hero;
+      const heroFolded = s.actors[s.actors.length - 1] === hero;
       if (heroFolded) return r < 0 ? `You folded, losing the ${chips(-r)} you bet.` : 'You folded.';
       return `Your opponent folded. You win ${chips(r)}.`;
     }
@@ -84,9 +84,13 @@
     return r < 0 ? `Showdown: your opponent's hand wins. You lose the ${chips(-r)} you bet.` : "Showdown: your opponent's hand wins.";
   }
 
-  /** "OOP checks", "IP bets 1.82": who did what, in order. */
-  function describe(line: string[]): string[] {
-    return line.map((step, i) => `${i % 2 === 0 ? 'OOP' : 'IP'}${i % 2 === hero ? ' (you)' : ''}: ${step}`);
+  /** "OOP: Check", "IP (you): Bet 1.82", "River: Q♥": who did what, in order. */
+  function describe(s: TrainerState): string[] {
+    return s.line.map((step, i) => {
+      const actor = s.actors[i];
+      if (actor === null) return `River: ${step[0]}${SUIT_SYMBOL[step[1]]}`;
+      return `${actor === 0 ? 'OOP' : 'IP'}${actor === hero ? ' (you)' : ''}: ${step}`;
+    });
   }
 </script>
 
@@ -130,7 +134,7 @@
   {:else}
     <div class="table">
       <div class="board">
-        {#each board as card}
+        {#each current.board as card}
           <span class="card" style:color={SUIT_COLOR[card[1]]}>{card[0]}{SUIT_SYMBOL[card[1]]}</span>
         {/each}
       </div>
@@ -160,7 +164,7 @@
       </div>
 
       <ol class="history">
-        {#each describe(current.line) as step}<li>{step}</li>{/each}
+        {#each describe(current) as step}<li>{step}</li>{/each}
         {#if current.line.length === 0}<li class="muted">You act first.</li>{/if}
       </ol>
     </div>

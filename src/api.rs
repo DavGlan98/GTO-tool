@@ -15,16 +15,16 @@
 use std::collections::HashMap;
 use std::fmt::Write;
 
-use crate::holdem::cards::{card_name, parse_cards};
+use crate::holdem::cards::{Card, card_name, parse_cards};
 use crate::holdem::presets;
 use crate::holdem::range::{Hand, class_name, make_hand};
-use crate::holdem::river::{RiverGame, RiverSolver};
-use crate::holdem::tree::{Node, TreeConfig, parse_sizes};
+use crate::holdem::postflop::{PostflopGame, PostflopSolver};
+use crate::holdem::tree::{Node, StreetSizes, TreeConfig, parse_sizes};
 use crate::holdem::view::node_view;
 
 #[derive(Default)]
 pub struct Api {
-    solver: Option<RiverSolver>,
+    solver: Option<PostflopSolver>,
 }
 
 impl Api {
@@ -96,32 +96,52 @@ impl Api {
         let board = parse_cards(get("board", ""))?;
         let oop = presets::resolve(get("oop", "")).map_err(|e| format!("OOP range: {e}"))?;
         let ip = presets::resolve(get("ip", "")).map_err(|e| format!("IP range: {e}"))?;
+        // River sizes keep their plain names; turn sizes add "turn_".
+        let street = |prefix: &str, bets: &'static str, raises: &'static str| -> Result<StreetSizes, String> {
+            let key = |k: &str| format!("{prefix}{k}");
+            let value = |k: &str, default: &'static str| params.get(key(k).as_str()).copied().unwrap_or(default);
+            Ok(StreetSizes {
+                bets: [parse_sizes(value("oop_bets", bets))?, parse_sizes(value("ip_bets", bets))?],
+                raises: [parse_sizes(value("oop_raises", raises))?, parse_sizes(value("ip_raises", raises))?],
+                all_in: value("allin", "yes") != "no",
+            })
+        };
         let config = TreeConfig {
             pot: num("pot", "20")?,
             stack: num("stack", "90")?,
-            bet_sizes: [parse_sizes(get("oop_bets", "50,100"))?, parse_sizes(get("ip_bets", "50,100"))?],
-            raise_sizes: [parse_sizes(get("oop_raises", "100"))?, parse_sizes(get("ip_raises", "100"))?],
-            add_all_in: get("allin", "yes") != "no",
+            turn: street("turn_", "66", "")?,
+            river: street("", "50,100", "100")?,
             max_raises: get("max_raises", "3").parse().map_err(|_| "Bad max_raises".to_string())?,
         };
         if config.pot <= 0.0 || config.stack < 0.0 {
             return Err("The pot must be positive and the stack not negative".into());
         }
-        let game = RiverGame::new(&board, [&oop, &ip], config)?;
+        // Drop the old solve first, so its memory can be reused.
+        self.solver = None;
+        let game = PostflopGame::new(&board, [&oop, &ip], config)?;
+        let memory = game.memory_needed();
+        if memory > MEMORY_LIMIT {
+            return Err(format!(
+                "This spot needs about {} MB, more than the {} MB limit. Use fewer bet sizes (especially on the turn), fewer raises, or narrower ranges.",
+                memory >> 20,
+                MEMORY_LIMIT >> 20
+            ));
+        }
         let combos = [game.weights[0].iter().sum::<f64>(), game.weights[1].iter().sum::<f64>()];
         let nodes = game.tree.nodes.len();
-        let solver = RiverSolver::new(game);
+        let solver = PostflopSolver::new(game);
         let exploitability = solver.exploitability();
         self.solver = Some(solver);
         Ok(format!(
-            ",\"combos\":[{},{}],\"nodes\":{nodes},\"exploitability\":{}",
+            ",\"combos\":[{},{}],\"nodes\":{nodes},\"memory_mb\":{},\"exploitability\":{}",
             number(combos[0]),
             number(combos[1]),
+            number((memory as f64 / 1048576.0 * 10.0).round() / 10.0),
             number(exploitability)
         ))
     }
 
-    fn solver(&self) -> Result<&RiverSolver, String> {
+    fn solver(&self) -> Result<&PostflopSolver, String> {
         self.solver.as_ref().ok_or("No spot is being solved".into())
     }
 
@@ -148,6 +168,7 @@ impl Api {
         let ended = v.ended.map_or("null".to_string(), string);
         write!(out, ",\"player\":{player},\"ended\":{ended},\"pot\":{},\"to_call\":{}", number(v.pot), number(v.to_call))
             .unwrap();
+        write!(out, ",\"board\":{},\"actors\":{},\"deal\":{}", cards(&v.board), actors(&v.actors), cards(&v.deal)).unwrap();
         let actions: Vec<String> = v.actions.iter().map(|a| string(a)).collect();
         let overall: Vec<String> = v.overall.iter().map(|&f| number(f)).collect();
         write!(out, ",\"actions\":[{}],\"overall\":[{}],\"classes\":[", actions.join(","), overall.join(",")).unwrap();
@@ -288,7 +309,7 @@ impl Api {
         if detail.player != hero {
             return Err("It is not the hero's turn".into());
         }
-        let (node, _) = solver.follow(&refs)?;
+        let node = solver.follow(&refs)?.node;
         let Node::Decision { actions, put_in, .. } = &solver.game.tree.nodes[node] else { unreachable!() };
         let labels: Vec<String> = actions.iter().map(|a| a.label()).collect();
         let action = params.get("action").copied().unwrap_or("");
@@ -332,10 +353,12 @@ impl Api {
     fn trainer_state(&self, line: &[String], hands: [usize; 2], hero: usize) -> Result<String, String> {
         let solver = self.solver()?;
         let refs: Vec<&str> = line.iter().map(String::as_str).collect();
-        let (node, _) = solver.follow(&refs)?;
+        let at = solver.follow(&refs)?;
         let quoted: Vec<String> = line.iter().map(|l| string(l)).collect();
-        let mut out = format!(",\"line\":[{}]", quoted.join(","));
-        match &solver.game.tree.nodes[node] {
+        let mut board = solver.game.board.clone();
+        board.extend(at.dealt);
+        let mut out = format!(",\"line\":[{}],\"actors\":{},\"board\":{}", quoted.join(","), actors(&at.actors), cards(&board));
+        match &solver.game.tree.nodes[at.node] {
             Node::Decision { actions, put_in, .. } => {
                 let labels: Vec<String> = actions.iter().map(|a| string(&a.label())).collect();
                 write!(
@@ -350,8 +373,8 @@ impl Api {
             terminal => {
                 let (how, pot) = match terminal {
                     Node::Fold { put_in, .. } => ("fold", put_in[0] + put_in[1]),
-                    Node::Showdown { put_in } => ("showdown", 2.0 * put_in),
-                    Node::Decision { .. } => unreachable!(),
+                    Node::Showdown { put_in, .. } => ("showdown", 2.0 * put_in),
+                    _ => return Err("The river card has not been dealt".into()),
                 };
                 let result = solver.hand_result(&refs, hands, hero)?;
                 let half_pot = solver.game.pot() / 2.0;
@@ -375,6 +398,19 @@ impl Api {
         }
         Ok(out)
     }
+}
+
+/// The most memory a solve may use for its learned data.
+const MEMORY_LIMIT: usize = 1 << 30;
+
+fn cards(list: &[Card]) -> String {
+    let names: Vec<String> = list.iter().map(|&c| string(&card_name(c))).collect();
+    format!("[{}]", names.join(","))
+}
+
+fn actors(list: &[Option<usize>]) -> String {
+    let items: Vec<String> = list.iter().map(|a| a.map_or("null".into(), |p| p.to_string())).collect();
+    format!("[{}]", items.join(","))
 }
 
 fn split_line(params: &HashMap<&str, &str>) -> Vec<String> {

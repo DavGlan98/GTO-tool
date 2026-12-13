@@ -32,6 +32,8 @@ Needs Rust (https://rustup.rs).
     cargo run --release -- river --line "Bet 10"   # IP's response to a half-pot bet
     cargo run --release -- river --board AhKd7c4s2h --pot 30 --stack 70 \
         --oop "AK,KQ,77,44,QJs,JTs" --ip "AA,KJ+,QQ" --bets "33,75"
+    cargo run --release -- turn           # solve a turn spot and every river after it
+    cargo run --release -- turn --line "Check,Check,Qh"   # OOP on the Qh river
     cargo run --release -- kuhn           # solve Kuhn poker with CFR+
     cargo run --release -- kuhn --algo cfr --iters 1000000
     cargo run --release -- leduc          # solve Leduc hold'em (round 1 shown)
@@ -69,14 +71,16 @@ stopgap until the tool solves preflop itself.
   - `presets.rs`: the named ranges in `ranges/`
   - `tree.rs`: the betting tree from bet and raise sizes
   - `view.rs`: the strategy at one point of the hand, per hand class
-  - `river.rs`: the river solver (Discounted CFR over whole ranges at once),
-    tested against the polarized-river toy game's exact solution
+  - `postflop.rs`: the turn and river solver (Discounted CFR over whole
+    ranges at once, with a chance node for the river card), tested against
+    the polarized-river toy game's exact solution, exact all-in equity, and
+    the average of 48 separately solved rivers
 
 ## Roadmap
 
 1. Kuhn poker (done)
 2. Leduc hold'em (done)
 3. River solver for no-limit hold'em (done)
-4. Turn and flop solving, with performance work
+4. Turn and flop solving, with performance work (turn done; next: speed, then flop)
 5. Batch-solve a library of common spots
-6. Trainer front end (web app with river solver, strategy browser and trainer)
+6. Trainer front end (web app with turn and river solver, strategy browser and trainer)
