@@ -18,7 +18,7 @@ use std::fmt::Write;
 use crate::holdem::cards::{Card, card_name, parse_cards};
 use crate::holdem::presets;
 use crate::holdem::range::{Hand, class_name, make_hand};
-use crate::holdem::postflop::{PostflopGame, PostflopSolver};
+use crate::holdem::postflop::{Pass, PostflopGame, PostflopSolver, Role};
 use crate::holdem::tree::{Node, StreetSizes, TreeConfig, parse_sizes};
 use crate::holdem::view::node_view;
 
@@ -129,11 +129,31 @@ impl Api {
         }
         let combos = [game.weights[0].iter().sum::<f64>(), game.weights[1].iter().sum::<f64>()];
         let nodes = game.tree.nodes.len();
-        let solver = PostflopSolver::new(game);
-        let exploitability = solver.exploitability();
+        let river_cards = game.river_cards.len();
+        let pot = number(game.pot());
+        // A turn spot can be solved split up: one instance for the turn and
+        // others for some river cards each (see `handle_binary`).
+        let role = match get("role", "full") {
+            "full" => Role::Full,
+            "turn" => Role::Turn,
+            "rivers" => Role::Rivers(
+                get("cards", "")
+                    .split(',')
+                    .filter(|c| !c.trim().is_empty())
+                    .map(|c| c.trim().parse().ok().filter(|&k| k < river_cards).ok_or(format!("Bad river card number: {c}")))
+                    .collect::<Result<_, _>>()?,
+            ),
+            other => return Err(format!("Unknown role: {other}")),
+        };
+        if role != Role::Full && river_cards == 0 {
+            return Err("Only a turn spot can be split up".into());
+        }
+        let solver = PostflopSolver::with_role(game, role);
+        // Only a full instance can measure itself.
+        let exploitability = if *solver.role() == Role::Full { solver.exploitability() } else { f64::NAN };
         self.solver = Some(solver);
         Ok(format!(
-            ",\"combos\":[{},{}],\"nodes\":{nodes},\"memory_mb\":{},\"exploitability\":{}",
+            ",\"combos\":[{},{}],\"nodes\":{nodes},\"river_cards\":{river_cards},\"pot\":{pot},\"memory_mb\":{},\"exploitability\":{}",
             number(combos[0]),
             number(combos[1]),
             number((memory as f64 / 1048576.0 * 10.0).round() / 10.0),
@@ -148,6 +168,9 @@ impl Api {
     fn solve_step(&mut self, params: &HashMap<&str, &str>) -> Result<String, String> {
         let iterations: u32 = params.get("iterations").copied().unwrap_or("10").parse().map_err(|_| "Bad iterations")?;
         let solver = self.solver.as_mut().ok_or("No spot is being solved")?;
+        if *solver.role() != Role::Full {
+            return Err("This instance solves only part of the spot".into());
+        }
         solver.run(iterations);
         let mut out = format!(",\"iterations\":{}", solver.iterations());
         // Measuring costs about as much as an iteration, so the page asks
@@ -185,6 +208,85 @@ impl Api {
         out.push(']');
         Ok(out)
     }
+}
+
+// --- Split solving ---------------------------------------------------------
+
+/// Binary operations for split solving; see `Api::handle_binary`.
+const BEGIN_ITERATION: u32 = 1;
+const CHANCE_REACH: u32 = 2;
+const RIVER_PASS: u32 = 3;
+const FINISH_PASS: u32 = 4;
+const EXPORT_SUMS: u32 = 5;
+const IMPORT_SUMS: u32 = 6;
+
+impl Api {
+    /// Split solving's hot path, in binary to keep the numbers cheap to
+    /// move. A request is little-endian u32 words, an operation and its
+    /// arguments, then f32 numbers; the reply is f32 numbers (or u32/f64
+    /// where noted).
+    ///
+    /// - `BEGIN_ITERATION` -> the iteration number (u32)
+    /// - `CHANCE_REACH player pass` -> reach at each chance node
+    /// - `RIVER_PASS iteration player pass` + reach -> river values
+    /// - `FINISH_PASS player pass` + summed river values -> nothing, or for an
+    ///   evaluation the player's value and best-response value (two f64)
+    /// - `EXPORT_SUMS` -> this instance's average-strategy sums
+    /// - `IMPORT_SUMS n card...` + sums -> nothing
+    ///
+    /// `pass` is 0 for CFR, 1 for evaluation.
+    pub fn handle_binary(&mut self, request: &[u8]) -> Result<Vec<u8>, String> {
+        let words = |n: usize| -> Result<Vec<u32>, String> {
+            request
+                .get(..4 * n)
+                .ok_or_else(|| "Request too short".to_string())
+                .map(|b| b.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect())
+        };
+        let floats = |from_word: usize| -> Vec<f32> {
+            request[(4 * from_word).min(request.len())..]
+                .chunks_exact(4)
+                .map(|w| f32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+                .collect()
+        };
+        let pass = |code: u32| match code {
+            0 => Ok(Pass::Cfr),
+            1 => Ok(Pass::Evaluate),
+            _ => Err(format!("Bad pass: {code}")),
+        };
+        let player = |p: u32| if p < 2 { Ok(p as usize) } else { Err(format!("Bad player: {p}")) };
+        let solver = self.solver.as_mut().ok_or("No spot is being solved")?;
+        let op = words(1)?[0];
+        Ok(match op {
+            BEGIN_ITERATION => solver.begin_iteration().to_le_bytes().to_vec(),
+            CHANCE_REACH => {
+                let w = words(3)?;
+                f32_bytes(&solver.chance_reach(player(w[1])?, pass(w[2])?))
+            }
+            RIVER_PASS => {
+                let w = words(4)?;
+                f32_bytes(&solver.river_pass(w[1], player(w[2])?, pass(w[3])?, &floats(4))?)
+            }
+            FINISH_PASS => {
+                let w = words(3)?;
+                match solver.finish_pass(player(w[1])?, pass(w[2])?, &floats(3))? {
+                    Some((ev, br)) => [ev.to_le_bytes(), br.to_le_bytes()].concat(),
+                    None => vec![],
+                }
+            }
+            EXPORT_SUMS => f32_bytes(&solver.export_sums()),
+            IMPORT_SUMS => {
+                let n = words(2)?[1] as usize;
+                let cards: Vec<usize> = words(2 + n)?[2..].iter().map(|&k| k as usize).collect();
+                solver.import_sums(&cards, &floats(2 + n))?;
+                vec![]
+            }
+            other => return Err(format!("Unknown operation: {other}")),
+        })
+    }
+}
+
+fn f32_bytes(values: &[f32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
 // --- Trainer -------------------------------------------------------------
@@ -503,6 +605,87 @@ mod tests {
             }
             assert!(r.contains("\"result\":") && r.contains("\"outcome\":"), "{r}");
         }
+    }
+
+    fn request(words: &[u32], floats: &[u8]) -> Vec<u8> {
+        let mut bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        bytes.extend_from_slice(floats);
+        bytes
+    }
+
+    fn add_floats(total: &mut Vec<u8>, more: &[u8]) {
+        if total.is_empty() {
+            *total = more.to_vec();
+            return;
+        }
+        for (t, m) in total.chunks_exact_mut(4).zip(more.chunks_exact(4)) {
+            let sum = f32::from_le_bytes([t[0], t[1], t[2], t[3]]) + f32::from_le_bytes([m[0], m[1], m[2], m[3]]);
+            t.copy_from_slice(&sum.to_le_bytes());
+        }
+    }
+
+    /// The web app's split solve: a turn instance and two river instances
+    /// trading binary messages, then gathering, then showing the solution.
+    #[test]
+    fn split_solving_through_the_binary_interface() {
+        let spot = "solve_start\nboard=Ks7d2c9h\npot=20\nstack=90\noop=AK,KQ,99,77,QJs,T8s\nip=AA,KJ,TT,QTs,86s\n\
+                    oop_bets=75\nip_bets=75\noop_raises=\nip_raises=\nturn_oop_bets=66\nturn_ip_bets=66";
+        let mut turn = Api::default();
+        assert!(turn.handle(&format!("{spot}\nrole=turn")).contains("\"river_cards\":48"));
+        let shares = ["0,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30,32,34,36,38,40,42,44,46", "1,3,5,7,9,11,13,15,17,19,21,23,25,27,29,31,33,35,37,39,41,43,45,47"];
+        let mut rivers: Vec<Api> = shares
+            .iter()
+            .map(|cards| {
+                let mut api = Api::default();
+                let r = api.handle(&format!("{spot}\nrole=rivers\ncards={cards}"));
+                assert!(r.contains("\"ok\":true"), "{r}");
+                api
+            })
+            .collect();
+        assert!(turn.handle("solve_step\niterations=1").contains("\"ok\":false"));
+
+        let pass = |turn: &mut Api, rivers: &mut [Api], it: u32, player: u32, kind: u32| {
+            let reach = turn.handle_binary(&request(&[CHANCE_REACH, player, kind], &[])).unwrap();
+            let mut total = Vec::new();
+            for r in rivers.iter_mut() {
+                add_floats(&mut total, &r.handle_binary(&request(&[RIVER_PASS, it, player, kind], &reach)).unwrap());
+            }
+            turn.handle_binary(&request(&[FINISH_PASS, player, kind], &total)).unwrap()
+        };
+        let iterations = 200;
+        for _ in 0..iterations {
+            let it = turn.handle_binary(&request(&[BEGIN_ITERATION], &[])).unwrap();
+            let it = u32::from_le_bytes([it[0], it[1], it[2], it[3]]);
+            for player in 0..2 {
+                assert!(pass(&mut turn, &mut rivers, it, player, 0).is_empty());
+            }
+        }
+        let best: Vec<f64> = (0..2)
+            .map(|p| {
+                let out = pass(&mut turn, &mut rivers, iterations, p, 1);
+                f64::from_le_bytes(out[8..16].try_into().unwrap())
+            })
+            .collect();
+        let exploitability = (best[0] + best[1]) / 2.0 / 20.0 * 100.0;
+        // The same as solving in one piece, up to f32 rounding.
+        let mut whole = Api::default();
+        whole.handle(spot);
+        let r = whole.handle(&format!("solve_step\niterations={iterations}"));
+        let one: f64 = field(&r, "exploitability").parse().unwrap();
+        assert!((exploitability - one).abs() < 0.05, "split {exploitability}, whole {one}");
+
+        for (r, cards) in rivers.iter_mut().zip(shares) {
+            let sums = r.handle_binary(&request(&[EXPORT_SUMS], &[])).unwrap();
+            let cards: Vec<u32> = cards.split(',').map(|c| c.parse().unwrap()).collect();
+            let words = [vec![IMPORT_SUMS, cards.len() as u32], cards].concat();
+            turn.handle_binary(&request(&words, &sums)).unwrap();
+        }
+        // The turn instance now holds the whole solution.
+        let r = turn.handle("view\nline=Check,Check,Qh");
+        assert!(r.contains("\"player\":0") && r.contains("\"Bet 15\""), "{r}");
+        let r = turn.handle("deal\nhero=1\nseed=7");
+        assert!(r.contains("\"ok\":true"), "{r}");
+        assert!(turn.handle_binary(&request(&[99], &[])).is_err());
     }
 
     #[test]

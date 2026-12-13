@@ -21,6 +21,7 @@ use super::cards::{Card, card_name, eval_best, parse_cards};
 use super::range::{Hand, Range};
 use super::tree::{Node, Tree, TreeConfig};
 
+use std::collections::HashMap;
 use std::ops::{Add, AddAssign, Div, Mul, Sub};
 
 /// The number types the solver computes in: f32 in the hot walks over the
@@ -113,9 +114,57 @@ pub struct PostflopGame {
     /// For each player's hand, the index of the same two cards in the
     /// opponent's range, or `NONE`.
     same_hand: [Vec<usize>; 2],
+    /// The chance nodes (river deals), in tree order.
+    pub chances: Vec<usize>,
+    /// For each node, one past the last node below it: the tree is built
+    /// depth first, so a node's subtree is a contiguous block.
+    subtree_end: Vec<usize>,
+    /// For each node below a river deal, which river card (index into
+    /// `river_cards`) it follows.
+    node_card: Vec<Option<usize>>,
 }
 
 const NONE: usize = usize::MAX;
+
+/// The chance nodes, each node's subtree end, and each node's river card.
+fn layout(tree: &Tree) -> (Vec<usize>, Vec<usize>, Vec<Option<usize>>) {
+    let nodes = &tree.nodes;
+    let children = |node: &Node| -> Vec<usize> {
+        match node {
+            Node::Decision { children, .. } | Node::Chance { children, .. } => children.clone(),
+            _ => vec![],
+        }
+    };
+    // Children always come after their parent, so walk backwards.
+    let mut end = vec![0; nodes.len()];
+    for i in (0..nodes.len()).rev() {
+        end[i] = children(&nodes[i]).iter().map(|&c| end[c]).max().unwrap_or(i + 1).max(i + 1);
+    }
+    let mut chances = Vec::new();
+    let mut node_card = vec![None; nodes.len()];
+    for (i, node) in nodes.iter().enumerate() {
+        if let Node::Chance { children, .. } = node {
+            chances.push(i);
+            for (k, &c) in children.iter().enumerate() {
+                for slot in &mut node_card[c..end[c]] {
+                    *slot = Some(k);
+                }
+            }
+        }
+    }
+    (chances, end, node_card)
+}
+
+fn sum_by_job(jobs: &[Job], results: Vec<Vec<Vec<f32>>>) -> HashMap<usize, Vec<f32>> {
+    let mut results = results.into_iter();
+    let mut total = results.next().unwrap_or_default();
+    for more in results {
+        for (t, v) in total.iter_mut().zip(&more) {
+            add_to(t, v);
+        }
+    }
+    jobs.iter().map(|j| j.node).zip(total).collect()
+}
 
 fn combo_id(hand: Hand) -> usize {
     hand[0] as usize * 52 + hand[1] as usize
@@ -180,7 +229,21 @@ impl PostflopGame {
         let same_hand = std::array::from_fn(|p| {
             hands[p].iter().map(|&h| index_of[1 - p][combo_id(h)].unwrap_or(NONE)).collect()
         });
-        Ok(PostflopGame { tree, board: board.to_vec(), river_cards, hands, weights, strength, evals, index_of, same_hand })
+        let (chances, subtree_end, node_card) = layout(&tree);
+        Ok(PostflopGame {
+            tree,
+            board: board.to_vec(),
+            river_cards,
+            hands,
+            weights,
+            strength,
+            evals,
+            index_of,
+            same_hand,
+            chances,
+            subtree_end,
+            node_card,
+        })
     }
 
     /// The index of `hand` in `player`'s range, if they can hold it.
@@ -282,6 +345,15 @@ impl PostflopGame {
         values
     }
 
+    /// Scales river values by how often the river card comes, and zeroes
+    /// the hands that hold it.
+    fn weigh_river(&self, player: usize, values: &mut [f32], cards: &[Card], card: Card) {
+        let weight = PostflopSolver::chance_weight(cards) as f32;
+        for (x, h) in values.iter_mut().zip(&self.hands[player]) {
+            *x = if h.contains(&card) { 0.0 } else { weight * *x };
+        }
+    }
+
     /// Bytes the solver needs for its learned data: two f32 numbers per
     /// action per hand at every decision.
     pub fn memory_needed(&self) -> usize {
@@ -308,6 +380,7 @@ pub struct PostflopSolver {
     pub game: PostflopGame,
     data: Vec<NodeData>,
     iteration: u32,
+    role: Role,
 }
 
 /// Turns per-hand regrets into a strategy: each action in proportion to its
@@ -353,43 +426,50 @@ impl Discounts {
     }
 }
 
+/// River values already computed elsewhere (by other threads or workers),
+/// by chance node: one value per hand for CFR, values then best-response
+/// values for evaluation.
+type Given<'a> = Option<&'a HashMap<usize, Vec<f32>>>;
+
 /// Returns the counterfactual value of each of `player`'s hands at `node`,
-/// and updates `player`'s regrets and average strategy below it.
+/// and updates `player`'s regrets and average strategy below it. `data`
+/// holds the nodes from `base` on.
+#[allow(clippy::too_many_arguments)]
 fn cfr(
     game: &PostflopGame,
     data: &mut [NodeData],
+    base: usize,
     d: Discounts,
     node: usize,
     player: usize,
     own_reach: &[f32],
     opp_reach: &[f32],
+    given: Given,
 ) -> Vec<f32> {
     let n_hands = game.hands[player].len();
     let (actor, children) = match &game.tree.nodes[node] {
         Node::Decision { player: p, children, .. } => (*p, children),
-        Node::Chance { cards, children, .. } => {
-            let weight = PostflopSolver::chance_weight(cards) as f32;
+        Node::Chance { cards, .. } => {
+            if let Some(values) = given {
+                return values.get(&node).cloned().unwrap_or_else(|| vec![0.0; n_hands]);
+            }
             let mut values = vec![0.0; n_hands];
-            for (&card, &child) in cards.iter().zip(children) {
-                let own = game.without_card(player, own_reach, card);
-                let opp = game.without_card(1 - player, opp_reach, card);
-                let child_values = cfr(game, data, d, child, player, &own, &opp);
-                for ((v, cv), h) in values.iter_mut().zip(&child_values).zip(&game.hands[player]) {
-                    if !h.contains(&card) {
-                        *v += weight * cv;
-                    }
-                }
+            for k in 0..cards.len() {
+                let v = river_value(game, data, base, d, node, k, player, own_reach, opp_reach);
+                add_to(&mut values, &v);
             }
             return values;
         }
         terminal => return game.terminal_values(terminal, player, opp_reach),
     };
-    if opp_reach.iter().all(|&r| r == 0.0) {
-        return vec![0.0; n_hands];
-    }
+    // No shortcut when the opponent never gets here: the values are all
+    // zero, but the player's average strategy must still take in this
+    // iteration's strategy (weighted by their own reach), or it freezes at
+    // whatever it was when the opponent last came here, and a best response
+    // exploits that.
     let n_actions = children.len();
     let n_actor = game.hands[actor].len();
-    let strategy = regret_matching(&data[node].regret, n_actions, n_actor);
+    let strategy = regret_matching(&data[node - base].regret, n_actions, n_actor);
     let mut values = vec![0.0; n_hands];
 
     if actor != player {
@@ -398,9 +478,8 @@ fn cfr(
             for ((r, &o), &p) in reach.iter_mut().zip(opp_reach).zip(s) {
                 *r = o * p;
             }
-            for (v, cv) in values.iter_mut().zip(cfr(game, data, d, child, player, own_reach, &reach)) {
-                *v += cv;
-            }
+            let v = cfr(game, data, base, d, child, player, own_reach, &reach, given);
+            add_to(&mut values, &v);
         }
         return values;
     }
@@ -411,13 +490,13 @@ fn cfr(
         for ((r, &o), &p) in reach.iter_mut().zip(own_reach).zip(s) {
             *r = o * p;
         }
-        av.copy_from_slice(&cfr(game, data, d, child, player, &reach, opp_reach));
+        av.copy_from_slice(&cfr(game, data, base, d, child, player, &reach, opp_reach, given));
         for ((v, &cv), &p) in values.iter_mut().zip(av.iter()).zip(s) {
             *v += p * cv;
         }
     }
 
-    let NodeData { regret, strategy_sum } = &mut data[node];
+    let NodeData { regret, strategy_sum } = &mut data[node - base];
     for a in 0..n_actions {
         let range = a * n_hands..(a + 1) * n_hands;
         let rows = regret[range.clone()].iter_mut().zip(&mut strategy_sum[range.clone()]);
@@ -430,6 +509,54 @@ fn cfr(
         }
     }
     values
+}
+
+/// River card `k`'s share of chance node `node`'s value: the river below,
+/// with hands that hold the card removed, weighted by how often it comes.
+#[allow(clippy::too_many_arguments)]
+fn river_value(
+    game: &PostflopGame,
+    data: &mut [NodeData],
+    base: usize,
+    d: Discounts,
+    node: usize,
+    k: usize,
+    player: usize,
+    own_reach: &[f32],
+    opp_reach: &[f32],
+) -> Vec<f32> {
+    let Node::Chance { cards, children, .. } = &game.tree.nodes[node] else { unreachable!("not a chance node") };
+    let card = cards[k];
+    let own = game.without_card(player, own_reach, card);
+    let opp = game.without_card(1 - player, opp_reach, card);
+    let mut values = cfr(game, data, base, d, children[k], player, &own, &opp, None);
+    game.weigh_river(player, &mut values, cards, card);
+    values
+}
+
+fn add_to(total: &mut [f32], values: &[f32]) {
+    for (t, v) in total.iter_mut().zip(values) {
+        *t += v;
+    }
+}
+
+/// How many threads to solve rivers on.
+fn thread_count() -> usize {
+    #[cfg(target_arch = "wasm32")]
+    {
+        1
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        static COUNT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *COUNT.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+    }
+}
+
+/// Splits `0..n` into at most `parts` runs of consecutive numbers.
+fn split_runs(n: usize, parts: usize) -> Vec<std::ops::Range<usize>> {
+    let parts = parts.clamp(1, n.max(1));
+    (0..parts).map(|g| g * n / parts..(g + 1) * n / parts).filter(|r| !r.is_empty()).collect()
 }
 
 /// Where a line of play leads, from `PostflopSolver::follow`.
@@ -448,43 +575,370 @@ pub struct Followed {
     pub actors: Vec<Option<usize>>,
 }
 
+/// Which part of the tree a solver instance learns. Solving a turn spot can
+/// be split up: one instance takes the turn, others each take some of the
+/// river cards, and they trade reach and values every pass (see
+/// `chance_reach`, `river_pass` and `finish_pass`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Role {
+    /// The whole tree.
+    Full,
+    /// The turn only: the rivers' values come from elsewhere.
+    Turn,
+    /// The rivers after these river cards (indices into `river_cards`).
+    Rivers(Vec<usize>),
+}
+
+/// The two kinds of pass over the tree.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pass {
+    /// Learn: update regrets and average strategies.
+    Cfr,
+    /// Measure: values of the average strategy, and of a best response.
+    Evaluate,
+}
+
+/// Both players' reach at one chance node, for one pass.
+struct Job {
+    node: usize,
+    /// Empty for evaluation, which needs only the opponent's reach.
+    own: Vec<f32>,
+    opp: Vec<f32>,
+}
+
 impl PostflopSolver {
     pub fn new(game: PostflopGame) -> PostflopSolver {
+        PostflopSolver::with_role(game, Role::Full)
+    }
+
+    pub fn with_role(game: PostflopGame, role: Role) -> PostflopSolver {
+        let owned = |node: usize| match (&role, game.node_card[node]) {
+            (Role::Full, _) | (Role::Turn, None) => true,
+            (Role::Rivers(ks), Some(k)) => ks.contains(&k),
+            _ => false,
+        };
         let data = game
             .tree
             .nodes
             .iter()
-            .map(|node| match node {
-                Node::Decision { player, actions, .. } => {
+            .enumerate()
+            .map(|(i, node)| match node {
+                Node::Decision { player, actions, .. } if owned(i) => {
                     let size = actions.len() * game.hands[*player].len();
                     NodeData { regret: vec![0.0; size], strategy_sum: vec![0.0; size] }
                 }
                 _ => NodeData::default(),
             })
             .collect();
-        PostflopSolver { game, data, iteration: 0 }
+        PostflopSolver { game, data, iteration: 0, role }
+    }
+
+    pub fn role(&self) -> &Role {
+        &self.role
     }
 
     pub fn iterations(&self) -> u32 {
         self.iteration
     }
 
+    /// Runs `iterations` iterations, solving the rivers on several threads
+    /// where the platform has them.
     pub fn run(&mut self, iterations: u32) {
+        assert_eq!(self.role, Role::Full, "only a full solver can run on its own");
         for _ in 0..iterations {
-            self.iteration += 1;
-            let d = Discounts::for_iteration(self.iteration);
+            let d = Discounts::for_iteration(self.begin_iteration());
             for player in 0..2 {
-                let own = to_f32(&self.game.weights[player]);
-                let opp = to_f32(&self.game.weights[1 - player]);
-                cfr(&self.game, &mut self.data, d, 0, player, &own, &opp);
+                let jobs = self.jobs(player, Pass::Cfr);
+                let values = self.rivers_cfr_threaded(&jobs, d, player);
+                self.finish_cfr(d, player, &values);
             }
         }
+    }
+
+    /// Starts an iteration and returns its number, for split solving.
+    pub fn begin_iteration(&mut self) -> u32 {
+        self.iteration += 1;
+        self.iteration
     }
 
     /// The weight of each river card: one over the cards that can come for
     /// a given pair of hands (48 unseen, less the 4 in the two hands).
     fn chance_weight(cards: &[Card]) -> f64 {
         1.0 / (cards.len() as f64 - 4.0)
+    }
+
+    /// Phase 1 of a pass: both players' reach at every chance node, walking
+    /// the turn top-down with the current strategy (CFR) or the average
+    /// strategy (evaluation). Chance nodes the opponent never reaches get
+    /// zero reach.
+    fn jobs(&self, player: usize, pass: Pass) -> Vec<Job> {
+        let n = [self.game.hands[player].len(), self.game.hands[1 - player].len()];
+        let mut found: HashMap<usize, Job> = HashMap::new();
+        let own = if pass == Pass::Cfr { to_f32(&self.game.weights[player]) } else { vec![] };
+        self.collect_jobs(0, player, pass, own, to_f32(&self.game.weights[1 - player]), &mut found);
+        self.game
+            .chances
+            .iter()
+            .map(|&node| {
+                found.remove(&node).unwrap_or_else(|| Job {
+                    node,
+                    own: if pass == Pass::Cfr { vec![0.0; n[0]] } else { vec![] },
+                    opp: vec![0.0; n[1]],
+                })
+            })
+            .collect()
+    }
+
+    fn collect_jobs(&self, node: usize, player: usize, pass: Pass, own: Vec<f32>, opp: Vec<f32>, found: &mut HashMap<usize, Job>) {
+        match &self.game.tree.nodes[node] {
+            Node::Chance { .. } => {
+                found.insert(node, Job { node, own, opp });
+            }
+            Node::Decision { player: actor, children, .. } => {
+                let n = self.game.hands[*actor].len();
+                let strategy = match pass {
+                    Pass::Cfr => regret_matching(&self.data[node].regret, children.len(), n),
+                    Pass::Evaluate => self.average_strategy_f32(node),
+                };
+                for (&child, s) in children.iter().zip(strategy.chunks_exact(n)) {
+                    let scale = |reach: &[f32]| reach.iter().zip(s).map(|(r, p)| r * p).collect::<Vec<f32>>();
+                    if *actor == player {
+                        let own = if own.is_empty() { vec![] } else { scale(&own) };
+                        self.collect_jobs(child, player, pass, own, opp.clone(), found);
+                    } else {
+                        self.collect_jobs(child, player, pass, own.clone(), scale(&opp), found);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Phase 2 of a CFR pass on this instance's threads: the summed river
+    /// values at every job's chance node.
+    fn rivers_cfr_threaded(&mut self, jobs: &[Job], d: Discounts, player: usize) -> HashMap<usize, Vec<f32>> {
+        let n_cards = self.game.river_cards.len();
+        let n_hands = self.game.hands[player].len();
+        if jobs.is_empty() {
+            return HashMap::new();
+        }
+        let groups = split_runs(n_cards, thread_count());
+        let game = &self.game;
+
+        // Each group of cards gets, for every chance node, the contiguous
+        // block of nodes under its cards: the tree is built depth first.
+        let mut ranges: Vec<(usize, usize, usize, usize)> = Vec::new(); // start, end, group, job
+        for (j, job) in jobs.iter().enumerate() {
+            let Node::Chance { children, .. } = &game.tree.nodes[job.node] else { unreachable!() };
+            for (g, ks) in groups.iter().enumerate() {
+                let end = if ks.end < n_cards { children[ks.end] } else { game.subtree_end[job.node] };
+                ranges.push((children[ks.start], end, g, j));
+            }
+        }
+        ranges.sort_unstable();
+        let mut pieces: Vec<Vec<(usize, usize, &mut [NodeData])>> = groups.iter().map(|_| Vec::new()).collect();
+        let (mut rest, mut offset) = (&mut self.data[..], 0);
+        for (start, end, g, j) in ranges {
+            let (_, tail) = rest.split_at_mut(start - offset);
+            let (piece, tail) = tail.split_at_mut(end - start);
+            pieces[g].push((j, start, piece));
+            rest = tail;
+            offset = end;
+        }
+
+        let work = |ks: std::ops::Range<usize>, mine: Vec<(usize, usize, &mut [NodeData])>| {
+            let mut out = vec![vec![0.0f32; n_hands]; jobs.len()];
+            for (j, base, slice) in mine {
+                let job = &jobs[j];
+                for k in ks.clone() {
+                    let v = river_value(game, slice, base, d, job.node, k, player, &job.own, &job.opp);
+                    add_to(&mut out[j], &v);
+                }
+            }
+            out
+        };
+        let results: Vec<Vec<Vec<f32>>> = if groups.len() == 1 {
+            vec![work(groups[0].clone(), pieces.pop().unwrap())]
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = groups
+                    .iter()
+                    .cloned()
+                    .zip(pieces)
+                    .map(|(ks, mine)| scope.spawn(move || work(ks, mine)))
+                    .collect();
+                handles.into_iter().map(|h| h.join().expect("river thread panicked")).collect()
+            })
+        };
+        sum_by_job(jobs, results)
+    }
+
+    /// Phase 2 of an evaluation pass on this instance's threads.
+    fn rivers_evaluate_threaded(&self, jobs: &[Job], player: usize) -> HashMap<usize, Vec<f32>> {
+        if jobs.is_empty() {
+            return HashMap::new();
+        }
+        let groups = split_runs(self.game.river_cards.len(), thread_count());
+        let work = |ks: std::ops::Range<usize>| -> Vec<Vec<f32>> {
+            jobs.iter().map(|job| self.rivers_evaluate(job, ks.clone(), player)).collect()
+        };
+        let results: Vec<Vec<Vec<f32>>> = if groups.len() == 1 {
+            vec![work(groups[0].clone())]
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = groups.iter().cloned().map(|ks| scope.spawn(move || work(ks))).collect();
+                handles.into_iter().map(|h| h.join().expect("river thread panicked")).collect()
+            })
+        };
+        sum_by_job(jobs, results)
+    }
+
+    /// Values then best-response values of the rivers `ks` at `job`.
+    fn rivers_evaluate(&self, job: &Job, ks: impl Iterator<Item = usize>, player: usize) -> Vec<f32> {
+        let n_hands = self.game.hands[player].len();
+        let mut out = vec![0.0; 2 * n_hands];
+        for k in ks {
+            let (ev, br) = self.river_evaluate(job.node, k, player, &job.opp);
+            add_to(&mut out[..n_hands], &ev);
+            add_to(&mut out[n_hands..], &br);
+        }
+        out
+    }
+
+    /// River card `k`'s share of a chance node's values, as in `river_value`.
+    fn river_evaluate(&self, node: usize, k: usize, player: usize, opp_reach: &[f32]) -> (Vec<f32>, Vec<f32>) {
+        let Node::Chance { cards, children, .. } = &self.game.tree.nodes[node] else { unreachable!() };
+        let card = cards[k];
+        let opp = self.game.without_card(1 - player, opp_reach, card);
+        let (mut ev, mut br) = self.evaluate(children[k], player, &opp, None);
+        self.game.weigh_river(player, &mut ev, cards, card);
+        self.game.weigh_river(player, &mut br, cards, card);
+        (ev, br)
+    }
+
+    /// Phase 3 of a CFR pass: the turn, bottom-up, with the rivers' values.
+    fn finish_cfr(&mut self, d: Discounts, player: usize, rivers: &HashMap<usize, Vec<f32>>) {
+        let own = to_f32(&self.game.weights[player]);
+        let opp = to_f32(&self.game.weights[1 - player]);
+        cfr(&self.game, &mut self.data, 0, d, 0, player, &own, &opp, Some(rivers));
+    }
+
+    /// Phase 3 of an evaluation pass: average chips per hand for `player`
+    /// from their range as a whole, playing the solution and playing a best
+    /// response to it.
+    fn finish_evaluate(&self, player: usize, rivers: &HashMap<usize, Vec<f32>>) -> (f64, f64) {
+        let (own, opp) = (&self.game.weights[player], &self.game.weights[1 - player]);
+        let (ev, br) = self.evaluate(0, player, &to_f32(opp), Some(rivers));
+        let pairs: f64 = self.game.compatible_reach(player, opp).iter().zip(own).map(|(c, w)| c * w).sum();
+        let average = |values: &[f32]| values.iter().zip(own).map(|(&v, w)| v as f64 * w).sum::<f64>() / pairs;
+        (average(&ev), average(&br))
+    }
+
+    // --- Split solving: the turn on one instance, rivers on others. --------
+    //
+    // Per iteration, call `begin_iteration` on every instance, then for each
+    // player: `chance_reach` on the turn instance; `river_pass` on each river
+    // instance with that reach; add up their outputs; `finish_pass` on the
+    // turn instance with the sum. Evaluation passes work the same way, with
+    // `finish_pass` returning the player's values. Numbers travel as flat f32
+    // lists, one block per chance node in `game.chances` order.
+
+    /// Phase 1 for split solving: per chance node, the player's reach (CFR
+    /// only) then the opponent's.
+    pub fn chance_reach(&self, player: usize, pass: Pass) -> Vec<f32> {
+        self.jobs(player, pass).into_iter().flat_map(|job| job.own.into_iter().chain(job.opp)).collect()
+    }
+
+    /// Phase 2 for split solving, on a river instance: per chance node, the
+    /// values of this instance's rivers (CFR), or values then best-response
+    /// values (evaluation).
+    pub fn river_pass(&mut self, iteration: u32, player: usize, pass: Pass, reach: &[f32]) -> Result<Vec<f32>, String> {
+        let Role::Rivers(ks) = self.role.clone() else { return Err("Not a river instance".into()) };
+        let jobs = self.split_jobs(player, pass, reach)?;
+        self.iteration = iteration;
+        let mut out = Vec::new();
+        for job in &jobs {
+            match pass {
+                Pass::Cfr => {
+                    let d = Discounts::for_iteration(iteration);
+                    let mut values = vec![0.0; self.game.hands[player].len()];
+                    for &k in &ks {
+                        let v = river_value(&self.game, &mut self.data, 0, d, job.node, k, player, &job.own, &job.opp);
+                        add_to(&mut values, &v);
+                    }
+                    out.extend(values);
+                }
+                Pass::Evaluate => out.extend(self.rivers_evaluate(job, ks.iter().copied(), player)),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Phase 3 for split solving, on the turn instance, with the river
+    /// instances' outputs added up. An evaluation pass returns the player's
+    /// average value and best-response value per hand, in chips.
+    pub fn finish_pass(&mut self, player: usize, pass: Pass, values: &[f32]) -> Result<Option<(f64, f64)>, String> {
+        if self.role != Role::Turn {
+            return Err("Not the turn instance".into());
+        }
+        let n = self.game.hands[player].len() * if pass == Pass::Cfr { 1 } else { 2 };
+        if values.len() != n * self.game.chances.len() {
+            return Err("Wrong number of river values".into());
+        }
+        let rivers: HashMap<usize, Vec<f32>> =
+            self.game.chances.iter().zip(values.chunks_exact(n.max(1))).map(|(&c, v)| (c, v.to_vec())).collect();
+        Ok(match pass {
+            Pass::Cfr => {
+                self.finish_cfr(Discounts::for_iteration(self.iteration), player, &rivers);
+                None
+            }
+            Pass::Evaluate => Some(self.finish_evaluate(player, &rivers)),
+        })
+    }
+
+    fn split_jobs(&self, player: usize, pass: Pass, reach: &[f32]) -> Result<Vec<Job>, String> {
+        let (n_own, n_opp) = (self.game.hands[player].len(), self.game.hands[1 - player].len());
+        let n_own = if pass == Pass::Cfr { n_own } else { 0 };
+        if reach.len() != (n_own + n_opp) * self.game.chances.len() {
+            return Err("Wrong amount of reach".into());
+        }
+        Ok(self
+            .game
+            .chances
+            .iter()
+            .zip(reach.chunks_exact((n_own + n_opp).max(1)))
+            .map(|(&node, block)| Job { node, own: block[..n_own].to_vec(), opp: block[n_own..].to_vec() })
+            .collect())
+    }
+
+    /// The average-strategy sums a river instance has learned, to hand to
+    /// the turn instance when solving ends.
+    pub fn export_sums(&self) -> Vec<f32> {
+        self.owned_nodes().flat_map(|i| self.data[i].strategy_sum.iter().copied()).collect()
+    }
+
+    /// Takes in a river instance's `export_sums`, so this instance holds
+    /// the whole solution and can show it.
+    pub fn import_sums(&mut self, cards: &[usize], sums: &[f32]) -> Result<(), String> {
+        let mut at = 0;
+        for i in 0..self.game.tree.nodes.len() {
+            let Node::Decision { player, actions, .. } = &self.game.tree.nodes[i] else { continue };
+            if !self.game.node_card[i].is_some_and(|k| cards.contains(&k)) {
+                continue;
+            }
+            let size = actions.len() * self.game.hands[*player].len();
+            let block = sums.get(at..at + size).ok_or("Too few strategy sums")?;
+            self.data[i].strategy_sum = block.to_vec();
+            at += size;
+        }
+        if at != sums.len() {
+            return Err("Too many strategy sums".into());
+        }
+        Ok(())
+    }
+
+    fn owned_nodes(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.data.len()).filter(|&i| !self.data[i].strategy_sum.is_empty())
     }
 
     /// The average strategy at a decision node, `[action * n_hands + hand]`.
@@ -494,7 +948,15 @@ impl PostflopSolver {
             panic!("node {node} is not a decision");
         };
         let (n_actions, n_hands) = (actions.len(), self.game.hands[*player].len());
-        normalize(&self.data[node].strategy_sum, n_actions, n_hands, |x| x as f64)
+        normalize(self.sums(node, n_actions * n_hands).as_ref(), n_actions, n_hands, |x| x as f64)
+    }
+
+    /// A node's average-strategy sums, or zeros (a uniform strategy) where
+    /// this instance has none, such as the rivers of a split solve that has
+    /// not gathered them yet.
+    fn sums(&self, node: usize, size: usize) -> std::borrow::Cow<'_, [f32]> {
+        let sums = &self.data[node].strategy_sum;
+        if sums.len() == size { std::borrow::Cow::Borrowed(sums) } else { std::borrow::Cow::Owned(vec![0.0; size]) }
     }
 
     /// The same in f32, for the walks over the tree.
@@ -502,29 +964,30 @@ impl PostflopSolver {
         let Node::Decision { player, actions, .. } = &self.game.tree.nodes[node] else {
             panic!("node {node} is not a decision");
         };
-        normalize(&self.data[node].strategy_sum, actions.len(), self.game.hands[*player].len(), |x| x)
+        let (n_actions, n_hands) = (actions.len(), self.game.hands[*player].len());
+        normalize(self.sums(node, n_actions * n_hands).as_ref(), n_actions, n_hands, |x| x)
     }
 
     /// Values of `player`'s hands when the opponent plays the average
     /// strategy: `.0` with `player` playing it too, `.1` with `player`
     /// playing the best possible counter-strategy. Both come from one walk:
     /// the opponent's reach, and so every terminal value, is the same.
-    fn evaluate(&self, node: usize, player: usize, opp_reach: &[f32]) -> (Vec<f32>, Vec<f32>) {
+    fn evaluate(&self, node: usize, player: usize, opp_reach: &[f32], given: Given) -> (Vec<f32>, Vec<f32>) {
         let n_hands = self.game.hands[player].len();
         let (actor, children) = match &self.game.tree.nodes[node] {
             Node::Decision { player: p, children, .. } => (*p, children),
-            Node::Chance { cards, children, .. } => {
-                let weight = Self::chance_weight(cards) as f32;
+            Node::Chance { cards, .. } => {
+                if let Some(values) = given {
+                    return match values.get(&node) {
+                        Some(v) => (v[..n_hands].to_vec(), v[n_hands..].to_vec()),
+                        None => (vec![0.0; n_hands], vec![0.0; n_hands]),
+                    };
+                }
                 let (mut ev, mut br) = (vec![0.0; n_hands], vec![0.0; n_hands]);
-                for (&card, &child) in cards.iter().zip(children) {
-                    let opp = self.game.without_card(1 - player, opp_reach, card);
-                    let (child_ev, child_br) = self.evaluate(child, player, &opp);
-                    for (i, h) in self.game.hands[player].iter().enumerate() {
-                        if !h.contains(&card) {
-                            ev[i] += weight * child_ev[i];
-                            br[i] += weight * child_br[i];
-                        }
-                    }
+                for k in 0..cards.len() {
+                    let (e, b) = self.river_evaluate(node, k, player, opp_reach);
+                    add_to(&mut ev, &e);
+                    add_to(&mut br, &b);
                 }
                 return (ev, br);
             }
@@ -540,7 +1003,7 @@ impl PostflopSolver {
         let mut br = vec![if actor == player { f32::NEG_INFINITY } else { 0.0 }; n_hands];
         for (a, &child) in children.iter().enumerate() {
             if actor == player {
-                let (child_ev, child_br) = self.evaluate(child, player, opp_reach);
+                let (child_ev, child_br) = self.evaluate(child, player, opp_reach, given);
                 for i in 0..n_hands {
                     ev[i] += strategy[a * n_hands + i] * child_ev[i];
                     br[i] = br[i].max(child_br[i]);
@@ -548,31 +1011,22 @@ impl PostflopSolver {
             } else {
                 let reach: Vec<f32> =
                     opp_reach.iter().enumerate().map(|(j, r)| r * strategy[a * n_actor + j]).collect();
-                let (child_ev, child_br) = self.evaluate(child, player, &reach);
-                for i in 0..n_hands {
-                    ev[i] += child_ev[i];
-                    br[i] += child_br[i];
-                }
+                let (child_ev, child_br) = self.evaluate(child, player, &reach, given);
+                add_to(&mut ev, &child_ev);
+                add_to(&mut br, &child_br);
             }
         }
         (ev, br)
     }
 
-    /// Average chips per hand for `player` from their range as a whole:
-    /// playing the solution, and playing a best response to it.
-    fn range_values(&self, player: usize) -> (f64, f64) {
-        let (own, opp) = (&self.game.weights[player], &self.game.weights[1 - player]);
-        let (ev, br) = self.evaluate(0, player, &to_f32(opp));
-        let pairs: f64 = self.game.compatible_reach(player, opp).iter().zip(own).map(|(c, w)| c * w).sum();
-        let average = |values: &[f32]| values.iter().zip(own).map(|(&v, w)| v as f64 * w).sum::<f64>() / pairs;
-        (average(&ev), average(&br))
-    }
-
     /// Exploitability and expected values together, for the cost of one.
     pub fn measure(&self) -> Measure {
-        let (ev0, br0) = self.range_values(0);
-        let (ev1, br1) = self.range_values(1);
-        Measure { exploitability: (br0 + br1) / 2.0 / self.game.pot() * 100.0, ev: [ev0, ev1] }
+        let [(ev0, br0), (ev1, br1)] = [0, 1].map(|player| {
+            let jobs = self.jobs(player, Pass::Evaluate);
+            let rivers = self.rivers_evaluate_threaded(&jobs, player);
+            self.finish_evaluate(player, &rivers)
+        });
+        Measure::from_values([ev0, ev1], [br0, br1], self.game.pot())
     }
 
     /// Expected value for [OOP, IP] in chips, with both playing the solution.
@@ -659,7 +1113,7 @@ impl PostflopSolver {
         let half_pot = self.game.pot() / 2.0;
         let evs = children
             .iter()
-            .map(|&child| self.evaluate(child, p, &to_f32(&at.reach[1 - p])).0[hand] as f64 / compatible + half_pot)
+            .map(|&child| self.evaluate(child, p, &to_f32(&at.reach[1 - p]), None).0[hand] as f64 / compatible + half_pot)
             .collect();
         let strategy = self.average_strategy(at.node);
         let freqs = (0..children.len()).map(|a| strategy[a * n + hand]).collect();
@@ -737,6 +1191,14 @@ pub struct Measure {
     pub exploitability: f64,
     /// Expected chips for [OOP, IP] playing the solution; they sum to zero.
     pub ev: [f64; 2],
+}
+
+impl Measure {
+    /// From each player's average value playing the solution and playing a
+    /// best response, in chips per hand.
+    pub fn from_values(ev: [f64; 2], best_response: [f64; 2], pot: f64) -> Measure {
+        Measure { exploitability: (best_response[0] + best_response[1]) / 2.0 / pot * 100.0, ev }
+    }
 }
 
 /// One hand's options at a decision, from `PostflopSolver::hand_detail`.
@@ -980,6 +1442,107 @@ mod tests {
         // Exact up to f32 rounding.
         assert!((detail.evs[1] - call).abs() < 1e-4, "call EV {}, expected {call}", detail.evs[1]);
         assert!(detail.evs[0].abs() < 1e-4, "fold EV {}", detail.evs[0]);
+    }
+
+    /// A line the opponent stops taking still needs the player's average
+    /// strategy kept up to date. Here AA always bets the turn after the first
+    /// iteration, so IP's spot after a check goes unvisited; it must still
+    /// settle on checking behind with KQ, or AA could exploit it by checking.
+    /// This used to stay 7% of the pot exploitable.
+    #[test]
+    fn lines_the_opponent_abandons_still_converge() {
+        let cfg = TreeConfig {
+            pot: 20.0,
+            stack: 90.0,
+            turn: StreetSizes { bets: [vec![0.66], vec![0.66]], raises: [vec![], vec![]], all_in: false },
+            river: StreetSizes::default(),
+            max_raises: 3,
+        };
+        let mut solver = PostflopSolver::new(game("Ks 7d 2c 9h", "AA", "KQ", cfg));
+        solver.run(200);
+        assert!(solver.exploitability() < 0.01, "exploitability {}", solver.exploitability());
+    }
+
+    /// Solves the same turn spot `iterations` times over two ways: in one
+    /// instance, and split as the web app's workers do it (one instance for
+    /// the turn, three for a third of the river cards each). Returns both,
+    /// and the split instances' own measurement before gathering.
+    fn solve_both_ways(iterations: u32) -> (PostflopSolver, PostflopSolver, Measure) {
+        let cfg = TreeConfig {
+            pot: 20.0,
+            stack: 90.0,
+            turn: StreetSizes { bets: [vec![0.66], vec![0.66]], raises: [vec![], vec![]], all_in: true },
+            river: StreetSizes { bets: [vec![0.75], vec![0.75]], raises: [vec![1.0], vec![1.0]], all_in: true },
+            max_raises: 2,
+        };
+        let spot = || game("Ks 7d 2c 9h", "AK,KQ,K9s,99,77,22,QJs,JTs,T8s,86s,A5s", "AA,KJ,KT,TT,88,QTs,86s,65s,A4s", cfg.clone());
+
+        let mut whole = PostflopSolver::new(spot());
+        whole.run(iterations);
+
+        let mut turn = PostflopSolver::with_role(spot(), Role::Turn);
+        let n_cards = turn.game.river_cards.len();
+        let shares: Vec<Vec<usize>> = (0..3).map(|w| (w..n_cards).step_by(3).collect()).collect();
+        let mut rivers: Vec<PostflopSolver> =
+            shares.iter().map(|ks| PostflopSolver::with_role(spot(), Role::Rivers(ks.clone()))).collect();
+        let pass = |turn: &mut PostflopSolver, rivers: &mut [PostflopSolver], it: u32, player: usize, pass: Pass| {
+            let reach = turn.chance_reach(player, pass);
+            let mut total: Vec<f32> = Vec::new();
+            for r in rivers.iter_mut() {
+                let v = r.river_pass(it, player, pass, &reach).unwrap();
+                if total.is_empty() {
+                    total = v;
+                } else {
+                    add_to(&mut total, &v);
+                }
+            }
+            turn.finish_pass(player, pass, &total).unwrap()
+        };
+        for _ in 0..iterations {
+            let it = turn.begin_iteration();
+            for player in 0..2 {
+                pass(&mut turn, &mut rivers, it, player, Pass::Cfr);
+            }
+        }
+        let values: Vec<(f64, f64)> =
+            (0..2).map(|p| pass(&mut turn, &mut rivers, iterations, p, Pass::Evaluate).unwrap()).collect();
+        let split = Measure::from_values([values[0].0, values[1].0], [values[0].1, values[1].1], 20.0);
+        for (r, ks) in rivers.iter().zip(&shares) {
+            turn.import_sums(ks, &r.export_sums()).unwrap();
+        }
+        (whole, turn, split)
+    }
+
+    fn max_strategy_gap(a: &PostflopSolver, b: &PostflopSolver) -> f64 {
+        let lines: [&[&str]; 3] = [&[], &["Check", "Check", "Qh"], &["Bet 13.2", "Call", "2s", "Check"]];
+        lines
+            .iter()
+            .map(|line| {
+                let (x, y) = (a.follow(line).unwrap(), b.follow(line).unwrap());
+                let (sx, sy) = (a.average_strategy(x.node), b.average_strategy(y.node));
+                sx.iter().zip(&sy).map(|(p, q)| (p - q).abs()).fold(0.0, f64::max)
+            })
+            .fold(0.0, f64::max)
+    }
+
+    /// Split solving is the same algorithm as solving in one piece.
+    #[test]
+    fn split_solving_matches_one_solver() {
+        // Early on, the two agree up to rounding.
+        let (whole, turn, split) = solve_both_ways(3);
+        let (one, gathered) = (whole.measure(), turn.measure());
+        assert!((split.exploitability - gathered.exploitability).abs() < 1e-4, "{split:?} vs {gathered:?}");
+        assert!((one.exploitability - gathered.exploitability).abs() < 1e-3 * one.exploitability, "{one:?} vs {gathered:?}");
+        assert!(max_strategy_gap(&whole, &turn) < 1e-4);
+
+        // Later, f32 rounding (sums taken in a different order) sends them
+        // down slightly different paths, to equally good solutions.
+        let (whole, turn, split) = solve_both_ways(60);
+        let (one, gathered) = (whole.measure(), turn.measure());
+        assert!((split.exploitability - gathered.exploitability).abs() < 1e-4, "{split:?} vs {gathered:?}");
+        assert!((one.exploitability - gathered.exploitability).abs() < 0.05, "{one:?} vs {gathered:?}");
+        assert!((one.ev[0] - gathered.ev[0]).abs() < 0.01, "{one:?} vs {gathered:?}");
+        assert!(max_strategy_gap(&whole, &turn) < 0.02);
     }
 
     #[test]

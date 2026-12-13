@@ -74,13 +74,17 @@ stopgap until the tool solves preflop itself.
   - `postflop.rs`: the turn and river solver (Discounted CFR over whole
     ranges at once, with a chance node for the river card), tested against
     the polarized-river toy game's exact solution, exact all-in equity, and
-    the average of 48 separately solved rivers
+    the average of 48 separately solved rivers. Turn spots solve their
+    rivers in parallel: on threads natively, and in the browser on helper
+    web workers (`web/src/lib/river.worker.ts`) that trade reach and
+    values with the main solver worker every pass
 
 ## Roadmap
 
 1. Kuhn poker (done)
 2. Leduc hold'em (done)
 3. River solver for no-limit hold'em (done)
-4. Turn and flop solving, with performance work (turn done; next: speed, then flop)
+4. Turn and flop solving, with performance work (turn done, with parallel
+   rivers; next: flop)
 5. Batch-solve a library of common spots
 6. Trainer front end (web app with turn and river solver, strategy browser and trainer)

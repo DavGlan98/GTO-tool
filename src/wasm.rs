@@ -4,6 +4,10 @@
 //! JavaScript calls `alloc` to get space for the request, writes UTF-8 into
 //! it, calls `call(ptr, len)`, then reads `output_len()` bytes from the
 //! pointer `call` returned. The request buffer is freed by `call`.
+//!
+//! `call_binary` works the same way for split solving's binary requests;
+//! its reply starts with a status byte: 0 and the result, or 1 and an error
+//! message.
 
 use std::cell::RefCell;
 
@@ -31,6 +35,21 @@ pub unsafe extern "C" fn call(ptr: *mut u8, len: usize) -> *const u8 {
     let reply = API.with(|api| api.borrow_mut().handle(&request));
     OUTPUT.with(|out| {
         *out.borrow_mut() = reply.into_bytes();
+        out.borrow().as_ptr()
+    })
+}
+
+/// # Safety
+/// As for `call`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn call_binary(ptr: *mut u8, len: usize) -> *const u8 {
+    let bytes = unsafe { Vec::from_raw_parts(ptr, len, len) };
+    let reply = match API.with(|api| api.borrow_mut().handle_binary(&bytes)) {
+        Ok(result) => [vec![0], result].concat(),
+        Err(e) => [vec![1], e.into_bytes()].concat(),
+    };
+    OUTPUT.with(|out| {
+        *out.borrow_mut() = reply;
         out.borrow().as_ptr()
     })
 }
