@@ -25,6 +25,18 @@ On Windows with Smart App Control on, a freshly built test binary is
 sometimes blocked (os error 4551). Running `cargo test` without
 `--release` builds a different binary, which usually gets through.
 
+## Preflop ranges
+
+`ranges/6max-100bb.txt` holds 6-max 100bb preflop ranges, each with its
+source and quality (solver, simplified, or derived). List them with
+`cargo run --release -- ranges` and use them as `@id`:
+
+    cargo run --release -- river --board Qs8d4c2h7s --pot 5.5 --stack 97.5 \
+        --oop @bb-call-vs-btn --ip @btn-rfi
+
+They assume low rake; at micro stakes solver ranges are tighter. They are a
+stopgap until the tool solves preflop itself.
+
 ## Layout
 
 - `src/game.rs`: the `Game` trait that any poker variant implements
@@ -35,6 +47,7 @@ sometimes blocked (os error 4551). Running `cargo test` without
 - `src/holdem/`: no-limit hold'em
   - `cards.rs`: card parsing and the hand evaluator
   - `range.rs`: ranges in standard notation (`QQ+,ATs+,KQo:0.5`)
+  - `presets.rs`: the named ranges in `ranges/`
   - `tree.rs`: the betting tree from bet and raise sizes
   - `river.rs`: the river solver (Discounted CFR over whole ranges at once),
     tested against the polarized-river toy game's exact solution

@@ -8,13 +8,15 @@ use gto::game::Game;
 use gto::games::kuhn::Kuhn;
 use gto::games::leduc::Leduc;
 use gto::holdem::cards::{card_name, parse_cards};
-use gto::holdem::range::{Range, class_name};
+use gto::holdem::presets;
+use gto::holdem::range::class_name;
 use gto::holdem::river::{RiverGame, RiverSolver};
 use gto::holdem::tree::{Node, TreeConfig, chips};
 
 const USAGE: &str = "\
 Usage:
   gto river [options]     Solve a heads-up no-limit hold'em river spot
+  gto ranges              List the preset preflop ranges (use them as @id)
   gto kuhn  [options]     Solve Kuhn poker (a test game)
   gto leduc [options]     Solve Leduc hold'em (a test game)
 
@@ -22,7 +24,8 @@ River options:
   --board CARDS     Five board cards        (default \"Ks7d2c9h3s\")
   --pot N           Pot at the river        (default 20)
   --stack N         Effective stack behind  (default 90)
-  --oop RANGE       Out-of-position range, e.g. \"QQ+,AKs,AQo:0.5\"
+  --oop RANGE       Out-of-position range, e.g. \"QQ+,AKs,AQo:0.5\" or a preset
+                    like @bb-call-vs-btn
   --ip RANGE        In-position range
   --bets LIST       Bet sizes in % of pot   (default \"50,100\")
   --raises LIST     Raise sizes in % of pot (default \"100\")
@@ -44,6 +47,7 @@ const DEFAULT_IP: &str = "22+,A2s+,K7s+,Q9s+,J9s+,T8s+,98s,87s,76s,65s,A9o+,KTo+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
+        Some("ranges") => list_presets(),
         Some(cmd @ ("river" | "kuhn" | "leduc")) => {
             parse_flags(&args[1..]).and_then(|flags| match cmd {
                 "river" => run_river(&flags),
@@ -104,8 +108,8 @@ fn run_river(flags: &Flags) -> Result<(), String> {
         &["board", "pot", "stack", "oop", "ip", "bets", "raises", "allin", "max-raises", "iters", "target", "line"],
     )?;
     let board = parse_cards(flags.get("board").map_or("Ks7d2c9h3s", String::as_str))?;
-    let oop = Range::parse(flags.get("oop").map_or(DEFAULT_OOP, String::as_str))?;
-    let ip = Range::parse(flags.get("ip").map_or(DEFAULT_IP, String::as_str))?;
+    let oop = presets::resolve(flags.get("oop").map_or(DEFAULT_OOP, String::as_str))?;
+    let ip = presets::resolve(flags.get("ip").map_or(DEFAULT_IP, String::as_str))?;
     let bets = sizes(flags.get("bets").map_or("50,100", String::as_str))?;
     let raises = sizes(flags.get("raises").map_or("100", String::as_str))?;
     let config = TreeConfig {
@@ -244,6 +248,16 @@ fn shown_prefix(line: &[&str]) -> String {
     let mut parts: Vec<&str> = line.to_vec();
     parts.push("<action>");
     parts.join(",")
+}
+
+fn list_presets() -> Result<(), String> {
+    for p in presets::all() {
+        let range = presets::resolve(&format!("@{}", p.id))?;
+        let combos = presets::combos(&range);
+        println!("@{:<18} {:>6.1} combos ({:>4.1}%)  [{}]  {}", p.id, combos, combos / 13.26, p.quality, p.name);
+    }
+    println!("\nSources and notes: ranges/6max-100bb.txt");
+    Ok(())
 }
 
 fn run_toy(name: &str, flags: &Flags) -> Result<(), String> {

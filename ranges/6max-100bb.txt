@@ -1,0 +1,66 @@
+# 6-max cash game preflop ranges, 100bb effective, 2.5bb opens (SB 3bb).
+#
+# Use one in the solver with @id, e.g.  --ip @btn-rfi --oop @bb-call-vs-btn
+#
+# quality:
+#   solver      taken from a published solver solution (hands raised at least
+#               half the time; mixed hands are rounded to in or out)
+#   simplified  a teaching chart, close to solver play but hand-tuned
+#   derived     assembled here from the sources named, as described in notes
+#
+# None of these account for high rake. At micro stakes (e.g. 2NL) solver
+# ranges are tighter, especially the big blind's defense: one raked solver
+# (5% capped at 4bb) defends only about 18% vs UTG and 41% vs BTN.
+# Source: https://gtopreflop.com/posts/big-blind-defense
+#
+# These are a stopgap. The goal is for this tool to compute its own preflop
+# ranges, at which point this file is replaced by solver output.
+
+[utg-rfi]
+name: UTG open
+percent: 16.4
+quality: solver
+source: https://www.pokerskill.com/charts/opening-ranges/
+range: 44+, A3s+, K7s+, Q9s+, J9s+, T8s+, 98s, 76s, AJo+, KQo
+
+[hj-rfi]
+name: HJ open
+percent: 22.3
+quality: solver
+source: https://www.pokerskill.com/charts/opening-ranges/
+range: 33+, A2s+, K5s+, Q8s+, J8s+, T8s+, 97s+, 87s, 76s, 65s, 54s, ATo+, KJo+, QJo
+
+[co-rfi]
+name: CO open
+percent: 28.2
+quality: solver
+source: https://www.pokerskill.com/charts/opening-ranges/
+range: 22+, A2s+, K4s+, Q6s+, J8s+, T7s+, 97s+, 86s+, 75s+, 65s, 54s, A9o+, KTo+, QTo+, JTo
+
+[btn-rfi]
+name: BTN open
+percent: 42.4
+quality: solver
+source: https://www.pokerskill.com/charts/opening-ranges/
+range: 22+, A2s+, K2s+, Q2s+, J4s+, T6s+, 96s+, 85s+, 74s+, 64s+, 53s+, 43s, A5o+, K8o+, Q9o+, J9o+, T9o, 98o
+
+[sb-rfi]
+name: SB open (raise or fold, no limps)
+percent: 33.0
+quality: simplified
+source: https://www.pokerskill.com/charts/opening-ranges/
+range: 22+, A2s+, K4s+, Q6s+, J7s+, T7s+, 96s+, 86s+, 76s, 65s, 54s, A5o+, K9o+, QTo+, JTo
+
+[bb-defend-vs-btn]
+name: BB defends vs BTN open (call and 3-bet together)
+percent: 52.3
+quality: simplified
+source: https://www.pokerskill.com/charts/opening-ranges/
+range: 22+, A2s+, K2s+, Q2s+, J4s+, T6s+, 95s+, 85s+, 74s+, 64s+, 53s+, A2o+, K5o+, Q8o+, J8o+, T8o+, 97o+, 87o
+
+[bb-call-vs-btn]
+name: BB flat-calls vs BTN open (the BB's range in a BTN vs BB single-raised pot)
+quality: derived
+source: https://www.pokerskill.com/charts/opening-ranges/ and https://gtopreflop.com/posts/big-blind-defense
+notes: The defend range above, minus the hands a raked solver 3-bets vs BTN (gtopreflop): AA-JJ, AKs, AKo, AQs always; TT 67%, T9s 96%, JTs 93%, A5o 87%, A5s 69%, K2s 43%, K3s 31%. The solver's full 3-bet range is about twice this size, so a few more strong hands would leave the flatting range in real solver play.
+range: 22+, A2s+, K2s+, Q2s+, J4s+, T6s+, 95s+, 85s+, 74s+, 64s+, 53s+, A2o+, K5o+, Q8o+, J8o+, T8o+, 97o+, 87o, JJ+:0, AKs:0, AKo:0, AQs:0, TT:0.33, T9s:0.04, JTs:0.07, A5o:0.13, A5s:0.31, K2s:0.57, K3s:0.69
