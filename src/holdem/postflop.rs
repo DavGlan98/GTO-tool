@@ -17,11 +17,12 @@
 //! Values are zero-sum: each player is treated as having put half the
 //! starting pot in, so a hand's value is chips won or lost from that point.
 
-use super::cards::{Card, card_name, eval_best, parse_cards};
+use super::cards::{Card, card_name, eval_fast, parse_cards};
 use super::range::{Hand, Range};
-use super::tree::{Node, Tree, TreeConfig};
+use super::tree::{Node, Street, Tree, TreeConfig};
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::ops::{Add, AddAssign, Div, Mul, Sub};
 
 /// The number types the solver computes in: f32 in the hot walks over the
@@ -95,38 +96,41 @@ impl BoardEval {
 /// Everything fixed about a spot: the board, both ranges, and the tree.
 pub struct PostflopGame {
     pub tree: Tree,
-    /// Four cards for a spot that starts on the turn, five on the river.
+    /// Three cards for a spot that starts on the flop, four on the turn,
+    /// five on the river.
     pub board: Vec<Card>,
-    /// The cards that can come on the river (empty for a river spot).
-    /// A showdown's `board` number indexes this list.
-    pub river_cards: Vec<Card>,
+    /// The cards the first deal can bring: the turn for a flop spot, the
+    /// river for a turn spot, none for a river spot.
+    pub deal_cards: Vec<Card>,
     /// Each player's possible hands (those not using a board card).
     pub hands: [Vec<Hand>; 2],
     /// Each hand's weight in its player's range.
     pub weights: [Vec<f64>; 2],
-    /// Strength on the starting board (best five of six cards on the turn).
+    /// Strength on the starting board (best five of the cards so far).
     pub strength: [Vec<u32>; 2],
-    /// One per final board: just the board for a river spot, otherwise one
-    /// per river card.
-    evals: Vec<BoardEval>,
+    /// One per final board (see `Tree::boards`), worked out the first time a
+    /// showdown needs it: a flop spot has thousands, and a helper solving
+    /// some turn cards needs only theirs.
+    evals: Vec<OnceLock<BoardEval>>,
     /// For each player, the index of each two-card combo, if they hold it.
     index_of: [Vec<Option<usize>>; 2],
     /// For each player's hand, the index of the same two cards in the
     /// opponent's range, or `NONE`.
     same_hand: [Vec<usize>; 2],
-    /// The chance nodes (river deals), in tree order.
+    /// The first deals (chance nodes with none above them), in tree order.
     pub chances: Vec<usize>,
     /// For each node, one past the last node below it: the tree is built
     /// depth first, so a node's subtree is a contiguous block.
     subtree_end: Vec<usize>,
-    /// For each node below a river deal, which river card (index into
-    /// `river_cards`) it follows.
+    /// For each node below a first deal, which card (index into
+    /// `deal_cards`) it follows.
     node_card: Vec<Option<usize>>,
 }
 
 const NONE: usize = usize::MAX;
 
-/// The chance nodes, each node's subtree end, and each node's river card.
+/// The first deals, each node's subtree end, and for each node below a first
+/// deal, which of its cards it follows.
 fn layout(tree: &Tree) -> (Vec<usize>, Vec<usize>, Vec<Option<usize>>) {
     let nodes = &tree.nodes;
     let children = |node: &Node| -> Vec<usize> {
@@ -143,6 +147,10 @@ fn layout(tree: &Tree) -> (Vec<usize>, Vec<usize>, Vec<Option<usize>>) {
     let mut chances = Vec::new();
     let mut node_card = vec![None; nodes.len()];
     for (i, node) in nodes.iter().enumerate() {
+        // Deals below another deal (the river after the turn) belong to it.
+        if node_card[i].is_some() {
+            continue;
+        }
         if let Node::Chance { children, .. } = node {
             chances.push(i);
             for (k, &c) in children.iter().enumerate() {
@@ -172,9 +180,12 @@ fn combo_id(hand: Hand) -> usize {
 
 impl PostflopGame {
     pub fn new(board: &[Card], ranges: [&Range; 2], config: TreeConfig) -> Result<PostflopGame, String> {
-        if board.len() != 4 && board.len() != 5 {
-            return Err(format!("The board needs 4 cards (turn) or 5 (river), got {}", board.len()));
-        }
+        let street = match board.len() {
+            3 => Street::Flop,
+            4 => Street::Turn,
+            5 => Street::River,
+            n => return Err(format!("The board needs 3 cards (flop), 4 (turn) or 5 (river), got {n}")),
+        };
         let mut hands: [Vec<Hand>; 2] = Default::default();
         let mut weights: [Vec<f64>; 2] = Default::default();
         let mut strength: [Vec<u32>; 2] = Default::default();
@@ -187,7 +198,7 @@ impl PostflopGame {
                 index_of[p][combo_id(hand)] = Some(hands[p].len());
                 let mut cards = board.to_vec();
                 cards.extend_from_slice(&hand);
-                strength[p].push(eval_best(&cards));
+                strength[p].push(if cards.len() >= 5 { eval_fast(&cards) } else { 0 });
                 hands[p].push(hand);
                 weights[p].push(w);
             }
@@ -197,35 +208,10 @@ impl PostflopGame {
             }
         }
 
-        let river_cards: Vec<Card> =
-            if board.len() == 4 { (0..52).filter(|c| !board.contains(c)).collect() } else { vec![] };
-        let evals = if river_cards.is_empty() {
-            vec![BoardEval::new(strength.clone(), &hands, board)]
-        } else {
-            river_cards
-                .iter()
-                .map(|&card| {
-                    let strength: [Vec<u32>; 2] = std::array::from_fn(|p| {
-                        hands[p]
-                            .iter()
-                            .map(|h| {
-                                if h.contains(&card) {
-                                    0
-                                } else {
-                                    let mut cards = board.to_vec();
-                                    cards.extend_from_slice(&[card, h[0], h[1]]);
-                                    eval_best(&cards)
-                                }
-                            })
-                            .collect()
-                    });
-                    let mut final_board = board.to_vec();
-                    final_board.push(card);
-                    BoardEval::new(strength, &hands, &final_board)
-                })
-                .collect()
-        };
-        let tree = Tree::build(config, &river_cards);
+        let deck: Vec<Card> = (0..52).filter(|c| !board.contains(c)).collect();
+        let tree = Tree::build(config, street, &deck);
+        let deal_cards = if street == Street::River { vec![] } else { deck };
+        let evals = tree.boards.iter().map(|_| OnceLock::new()).collect();
         let same_hand = std::array::from_fn(|p| {
             hands[p].iter().map(|&h| index_of[1 - p][combo_id(h)].unwrap_or(NONE)).collect()
         });
@@ -233,7 +219,7 @@ impl PostflopGame {
         Ok(PostflopGame {
             tree,
             board: board.to_vec(),
-            river_cards,
+            deal_cards,
             hands,
             weights,
             strength,
@@ -255,13 +241,47 @@ impl PostflopGame {
         self.tree.config.pot
     }
 
-    /// Hand strengths for `player` on final board `board`, or on the
-    /// starting board if the river is not known yet.
-    pub fn strengths(&self, player: usize, board: Option<usize>) -> &[u32] {
-        match board {
-            Some(k) => &self.evals[k].strength[player],
-            None => &self.strength[player],
+    /// Hand strengths for `player` with `dealt` added to the board (0 for
+    /// hands that hold a dealt card). For display.
+    pub fn strengths(&self, player: usize, dealt: &[Card]) -> Vec<u32> {
+        if dealt.is_empty() {
+            return self.strength[player].clone();
         }
+        let mut cards: Vec<Card> = self.board.iter().chain(dealt).copied().collect();
+        let n = cards.len();
+        self.hands[player]
+            .iter()
+            .map(|h| {
+                if dealt.iter().any(|c| h.contains(c)) {
+                    return 0;
+                }
+                cards.truncate(n);
+                cards.extend_from_slice(h);
+                eval_fast(&cards)
+            })
+            .collect()
+    }
+
+    /// Hand strengths on final board `board`, worked out on first use.
+    fn eval(&self, board: usize) -> &BoardEval {
+        self.evals[board].get_or_init(|| {
+            let final_board: Vec<Card> = self.board.iter().chain(&self.tree.boards[board]).copied().collect();
+            let strength = std::array::from_fn(|p| {
+                let mut cards = final_board.clone();
+                self.hands[p]
+                    .iter()
+                    .map(|h| {
+                        if final_board.contains(&h[0]) || final_board.contains(&h[1]) {
+                            return 0;
+                        }
+                        cards.truncate(5);
+                        cards.extend_from_slice(h);
+                        eval_fast(&cards)
+                    })
+                    .collect()
+            });
+            BoardEval::new(strength, &self.hands, &final_board)
+        })
     }
 
     /// `reach` with the hands that hold `card` taken out.
@@ -310,7 +330,7 @@ impl PostflopGame {
     /// Wins `amount` against each weaker opponent hand and loses it against
     /// each stronger one, skipping opponent hands that share a card.
     fn showdown_values<F: Real>(&self, player: usize, opp_reach: &[F], amount: F, board: usize) -> Vec<F> {
-        let eval = &self.evals[board];
+        let eval = self.eval(board);
         let (mine, theirs) = (&eval.ranked[player], &eval.ranked[1 - player]);
         let mut values = vec![F::ZERO; self.hands[player].len()];
 
@@ -566,11 +586,8 @@ pub struct Followed {
     /// Each player's hand reach under the average strategy (and zero for
     /// hands that hold the dealt river card).
     pub reach: [Vec<f64>; 2],
-    /// The final board's number once the river is known (always 0 for a
-    /// spot that starts on the river).
-    pub board: Option<usize>,
-    /// The river card, if it was dealt along the line.
-    pub dealt: Option<Card>,
+    /// The cards dealt along the line (turn, river).
+    pub dealt: Vec<Card>,
     /// Who took each step: 0 or 1 for actions, `None` for a dealt card.
     pub actors: Vec<Option<usize>>,
 }
@@ -585,7 +602,8 @@ pub enum Role {
     Full,
     /// The turn only: the rivers' values come from elsewhere.
     Turn,
-    /// The rivers after these river cards (indices into `river_cards`).
+    /// The subtrees after these cards of the first deal (indices into
+    /// `deal_cards`): river cards for a turn spot, turn cards for a flop spot.
     Rivers(Vec<usize>),
 }
 
@@ -717,7 +735,7 @@ impl PostflopSolver {
     /// Phase 2 of a CFR pass on this instance's threads: the summed river
     /// values at every job's chance node.
     fn rivers_cfr_threaded(&mut self, jobs: &[Job], d: Discounts, player: usize) -> HashMap<usize, Vec<f32>> {
-        let n_cards = self.game.river_cards.len();
+        let n_cards = self.game.deal_cards.len();
         let n_hands = self.game.hands[player].len();
         if jobs.is_empty() {
             return HashMap::new();
@@ -778,7 +796,7 @@ impl PostflopSolver {
         if jobs.is_empty() {
             return HashMap::new();
         }
-        let groups = split_runs(self.game.river_cards.len(), thread_count());
+        let groups = split_runs(self.game.deal_cards.len(), thread_count());
         let work = |ks: std::ops::Range<usize>| -> Vec<Vec<f32>> {
             jobs.iter().map(|job| self.rivers_evaluate(job, ks.clone(), player)).collect()
         };
@@ -1048,8 +1066,7 @@ impl PostflopSolver {
         let mut at = Followed {
             node: 0,
             reach: game.weights.clone(),
-            board: if game.river_cards.is_empty() { Some(0) } else { None },
-            dealt: None,
+            dealt: Vec::new(),
             actors: Vec::new(),
         };
         for step in line {
@@ -1071,7 +1088,7 @@ impl PostflopSolver {
                 Node::Chance { cards, children, .. } => {
                     let card = match parse_cards(step).as_deref() {
                         Ok([card]) => *card,
-                        _ => return Err(format!("Expected a river card, got \"{step}\"")),
+                        _ => return Err(format!("Expected a card to deal, got \"{step}\"")),
                     };
                     let Some(k) = cards.iter().position(|&c| c == card) else {
                         return Err(format!("{} is already on the board", card_name(card)));
@@ -1080,8 +1097,7 @@ impl PostflopSolver {
                         at.reach[p] = game.without_card(p, &at.reach[p], card);
                     }
                     at.node = children[k];
-                    at.board = Some(k);
-                    at.dealt = Some(card);
+                    at.dealt.push(card);
                     at.actors.push(None);
                 }
                 _ => return Err(format!("The hand is already over before \"{step}\"")),
@@ -1096,15 +1112,15 @@ impl PostflopSolver {
         let at = self.follow(line)?;
         let (p, children) = match &self.game.tree.nodes[at.node] {
             Node::Decision { player, children, .. } => (*player, children),
-            Node::Chance { .. } => return Err("The river card has not been dealt".into()),
+            Node::Chance { .. } => return Err("The next card has not been dealt".into()),
             _ => return Err("The hand is already over".into()),
         };
         let n = self.game.hands[p].len();
         if hand >= n {
             return Err("No such hand".into());
         }
-        if at.dealt.is_some_and(|c| self.game.hands[p][hand].contains(&c)) {
-            return Err("This hand holds the river card".into());
+        if at.dealt.iter().any(|c| self.game.hands[p][hand].contains(c)) {
+            return Err("This hand holds a card that was dealt".into());
         }
         let compatible = self.game.compatible_reach(p, &at.reach[1 - p])[hand];
         if compatible <= 0.0 {
@@ -1173,7 +1189,7 @@ impl PostflopSolver {
                 if folder == player { -amount } else { amount }
             }
             Node::Showdown { put_in, board } => {
-                let strength = &self.game.evals[board].strength;
+                let strength = &self.game.eval(board).strength;
                 let mine = strength[player][hands[player]];
                 let theirs = strength[1 - player][hands[1 - player]];
                 (half_pot + put_in) * ((mine > theirs) as i32 - (mine < theirs) as i32) as f64
@@ -1218,6 +1234,7 @@ pub struct HandDetail {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::holdem::cards::eval_best;
     use crate::holdem::range::make_hand;
     use crate::holdem::tree::StreetSizes;
 
@@ -1225,6 +1242,7 @@ mod tests {
         TreeConfig {
             pot: 10.0,
             stack: 100.0,
+            flop: StreetSizes::default(),
             turn: StreetSizes::default(),
             river: StreetSizes { bets: [oop_bets, ip_bets], raises: [vec![], vec![]], all_in: false },
             max_raises: 3,
@@ -1324,6 +1342,7 @@ mod tests {
         let cfg = TreeConfig {
             pot: 20.0,
             stack: 90.0,
+            flop: StreetSizes::default(),
             turn: StreetSizes::default(),
             river: StreetSizes { bets: [vec![0.5, 1.0], vec![0.5, 1.0]], raises: [vec![1.0], vec![1.0]], all_in: true },
             max_raises: 3,
@@ -1394,7 +1413,7 @@ mod tests {
         assert!(turn.exploitability() < 0.2, "turn exploitability {}", turn.exploitability());
 
         let (mut weighted_ev, mut total_pairs) = (0.0, 0.0);
-        for &card in &turn.game.river_cards {
+        for &card in &turn.game.deal_cards {
             let river_board = format!("{board} {}", card_name(card));
             let mut river = PostflopSolver::new(game(&river_board, oop, ip, turn_cfg.clone()));
             river.run(1000);
@@ -1415,6 +1434,7 @@ mod tests {
         let cfg = TreeConfig {
             pot: 10.0,
             stack: 100.0,
+            flop: StreetSizes::default(),
             turn: StreetSizes { bets: [vec![], vec![]], raises: [vec![], vec![]], all_in: true },
             river: StreetSizes::default(),
             max_raises: 3,
@@ -1444,6 +1464,72 @@ mod tests {
         assert!(detail.evs[0].abs() < 1e-4, "fold EV {}", detail.evs[0]);
     }
 
+    /// With no betting allowed on the flop, a flop spot is the average of the
+    /// 49 turn spots, each weighted by how many pairs of hands can see that
+    /// turn card; each turn spot has its own rivers and betting.
+    #[test]
+    fn flop_without_betting_averages_the_turns() {
+        let (board, oop, ip) = ("Ks 7d 2c", "AK,KQ,99,77,QJs,T8s", "AA,KJ,TT,QTs,86s");
+        let cfg = TreeConfig {
+            pot: 10.0,
+            stack: 100.0,
+            flop: StreetSizes::default(),
+            turn: StreetSizes { bets: [vec![0.66], vec![0.66]], raises: [vec![], vec![]], all_in: false },
+            river: StreetSizes { bets: [vec![1.0], vec![1.0]], raises: [vec![], vec![]], all_in: false },
+            max_raises: 2,
+        };
+        let mut flop = PostflopSolver::new(game(board, oop, ip, cfg.clone()));
+        flop.run(400);
+        assert!(flop.exploitability() < 0.1, "flop exploitability {}", flop.exploitability());
+
+        let (mut weighted_ev, mut total_pairs) = (0.0, 0.0);
+        for &card in &flop.game.deal_cards {
+            let turn_board = format!("{board} {}", card_name(card));
+            let mut turn = PostflopSolver::new(game(&turn_board, oop, ip, cfg.clone()));
+            turn.run(400);
+            let g = &turn.game;
+            let pairs: f64 = g.compatible_reach(0, &g.weights[1]).iter().zip(&g.weights[0]).map(|(c, w)| c * w).sum();
+            weighted_ev += pairs * turn.expected_values()[0];
+            total_pairs += pairs;
+        }
+        let expected = weighted_ev / total_pairs;
+        let got = flop.expected_values()[0];
+        assert!((got - expected).abs() < 0.02, "flop EV {got}, average of turns {expected}");
+    }
+
+    /// All-in on the flop: the call's value is exactly the equity over every
+    /// turn and river that can come (45 x 44 in order).
+    #[test]
+    fn flop_all_in_is_worth_its_equity() {
+        let cfg = TreeConfig {
+            pot: 10.0,
+            stack: 100.0,
+            flop: StreetSizes { bets: [vec![], vec![]], raises: [vec![], vec![]], all_in: true },
+            turn: StreetSizes::default(),
+            river: StreetSizes::default(),
+            max_raises: 3,
+        };
+        let solver = PostflopSolver::new(game("As Kd 7c", "QsQh", "AhJh", cfg));
+        let detail = solver.hand_detail(&["All-in 100"], 0).unwrap();
+
+        let (queens, ace_jack) = (parse_cards("QsQh").unwrap(), parse_cards("AhJh").unwrap());
+        let board = parse_cards("As Kd 7c").unwrap();
+        let live: Vec<Card> = (0..52).filter(|c| !board.contains(c) && !queens.contains(c) && !ace_jack.contains(c)).collect();
+        let (mut wins, mut losses, mut runouts) = (0, 0, 0);
+        for &turn in &live {
+            for &river in live.iter().filter(|&&r| r != turn) {
+                let full = |hand: &[Card]| eval_best(&[&board[..], &[turn, river], hand].concat());
+                let (a, b) = (full(&ace_jack), full(&queens));
+                wins += (a > b) as i32;
+                losses += (a < b) as i32;
+                runouts += 1;
+            }
+        }
+        assert_eq!(runouts, 45 * 44);
+        let call = 105.0 * (wins - losses) as f64 / runouts as f64 + 5.0;
+        assert!((detail.evs[1] - call).abs() < 1e-4, "call EV {}, expected {call}", detail.evs[1]);
+    }
+
     /// A line the opponent stops taking still needs the player's average
     /// strategy kept up to date. Here AA always bets the turn after the first
     /// iteration, so IP's spot after a check goes unvisited; it must still
@@ -1454,6 +1540,7 @@ mod tests {
         let cfg = TreeConfig {
             pot: 20.0,
             stack: 90.0,
+            flop: StreetSizes::default(),
             turn: StreetSizes { bets: [vec![0.66], vec![0.66]], raises: [vec![], vec![]], all_in: false },
             river: StreetSizes::default(),
             max_raises: 3,
@@ -1471,6 +1558,7 @@ mod tests {
         let cfg = TreeConfig {
             pot: 20.0,
             stack: 90.0,
+            flop: StreetSizes::default(),
             turn: StreetSizes { bets: [vec![0.66], vec![0.66]], raises: [vec![], vec![]], all_in: true },
             river: StreetSizes { bets: [vec![0.75], vec![0.75]], raises: [vec![1.0], vec![1.0]], all_in: true },
             max_raises: 2,
@@ -1481,7 +1569,7 @@ mod tests {
         whole.run(iterations);
 
         let mut turn = PostflopSolver::with_role(spot(), Role::Turn);
-        let n_cards = turn.game.river_cards.len();
+        let n_cards = turn.game.deal_cards.len();
         let shares: Vec<Vec<usize>> = (0..3).map(|w| (w..n_cards).step_by(3).collect()).collect();
         let mut rivers: Vec<PostflopSolver> =
             shares.iter().map(|ks| PostflopSolver::with_role(spot(), Role::Rivers(ks.clone()))).collect();
@@ -1550,6 +1638,7 @@ mod tests {
         let cfg = TreeConfig {
             pot: 20.0,
             stack: 90.0,
+            flop: StreetSizes::default(),
             turn: StreetSizes { bets: [vec![0.66], vec![0.66]], raises: [vec![], vec![]], all_in: true },
             river: StreetSizes { bets: [vec![0.75], vec![0.75]], raises: [vec![], vec![]], all_in: true },
             max_raises: 2,
@@ -1562,7 +1651,7 @@ mod tests {
 
         let at = solver.follow(&["Check", "Check", "Qh"]).unwrap();
         assert_eq!(at.actors, [Some(0), Some(1), None]);
-        assert_eq!(at.dealt, parse_cards("Qh").unwrap().first().copied());
+        assert_eq!(at.dealt, parse_cards("Qh").unwrap());
         // KQ with the queen of hearts is gone from both players' reach.
         let kq = solver.game.hand_index(0, make_hand(parse_cards("Kh").unwrap()[0], parse_cards("Qh").unwrap()[0])).unwrap();
         assert_eq!(at.reach[0][kq], 0.0);

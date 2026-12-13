@@ -1,13 +1,24 @@
 <script lang="ts">
   import type { ClassStrategy, NodeView } from './engine';
-  import { RANKS, SUITS, SUIT_COLOR, SUIT_SYMBOL, actionColors, chips, classCombos, gridClass, percent } from './cards';
+  import {
+    RANKS,
+    SUITS,
+    SUIT_COLOR,
+    SUIT_SYMBOL,
+    actionColors,
+    chips,
+    classCombos,
+    dealtStreet,
+    gridClass,
+    percent,
+    startStreet,
+  } from './cards';
 
   let {
     view,
     line,
     navigate,
-    turn,
-  }: { view: NodeView; line: string[]; navigate: (line: string[]) => void; turn: boolean } = $props();
+  }: { view: NodeView; line: string[]; navigate: (line: string[]) => void } = $props();
 
   const colors = $derived(actionColors(view.actions));
   const byClass = $derived(Object.fromEntries(view.classes.map((c) => [c.class, c])) as Record<string, ClassStrategy>);
@@ -15,10 +26,12 @@
   let hovered: string | null = $state(null);
   const detail = $derived(hovered ? byClass[hovered] : undefined);
   const dealing = $derived(view.deal.length > 0);
+  // The street the next card opens: the turn after the flop, else the river.
+  const nextStreet = $derived(view.board.length === 3 ? 'turn' : 'river');
 
   function crumb(step: string, i: number): string {
     const actor = view.actors[i];
-    return actor === null ? `River ${step[0]}${SUIT_SYMBOL[step[1]]}` : `${actor === 0 ? 'OOP' : 'IP'} ${step}`;
+    return actor === null ? `${dealtStreet(view.board, view.actors, i)} ${step[0]}${SUIT_SYMBOL[step[1]]}` : `${actor === 0 ? 'OOP' : 'IP'} ${step}`;
   }
 
   function randomCard() {
@@ -28,7 +41,7 @@
 
 <div class="strategy">
   <nav class="crumbs">
-    <button class="crumb" class:current={line.length === 0} onclick={() => navigate([])}>{turn ? 'Turn' : 'River'}</button>
+    <button class="crumb" class:current={line.length === 0} onclick={() => navigate([])}>{startStreet(view.board, view.actors)}</button>
     {#each line as step, i}
       <span class="sep">›</span>
       <button class="crumb" class:current={i === line.length - 1} onclick={() => navigate(line.slice(0, i + 1))}
@@ -45,10 +58,10 @@
   {#if dealing}
     <div class="deal">
       <header>
-        <h2>Deal the river</h2>
+        <h2>Deal the {nextStreet}</h2>
         <span class="muted">pot {chips(view.pot)}</span>
       </header>
-      <p class="muted">Pick the river card to see how both players continue. Every card was solved.</p>
+      <p class="muted">Pick the {nextStreet} card to see how both players continue. Every card was solved.</p>
       <div class="deck">
         {#each SUITS as suit}
           {#each RANKS as rank}

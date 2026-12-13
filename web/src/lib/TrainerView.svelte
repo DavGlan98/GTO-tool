@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { Deal, Engine, Grade, Graded, TrainerState } from './engine';
-  import { SUIT_COLOR, SUIT_SYMBOL, actionColors, chips, percent } from './cards';
+  import { SUIT_COLOR, SUIT_SYMBOL, actionColors, chips, dealtStreet, percent } from './cards';
 
   let { engine }: { engine: Engine } = $props();
 
@@ -84,11 +84,11 @@
     return r < 0 ? `Showdown: your opponent's hand wins. You lose the ${chips(-r)} you bet.` : "Showdown: your opponent's hand wins.";
   }
 
-  /** "OOP: Check", "IP (you): Bet 1.82", "River: Q♥": who did what, in order. */
+  /** "OOP: Check", "IP (you): Bet 1.82", "Turn: Q♥": who did what, in order. */
   function describe(s: TrainerState): string[] {
     return s.line.map((step, i) => {
       const actor = s.actors[i];
-      if (actor === null) return `River: ${step[0]}${SUIT_SYMBOL[step[1]]}`;
+      if (actor === null) return `${dealtStreet(s.board, s.actors, i)}: ${step[0]}${SUIT_SYMBOL[step[1]]}`;
       return `${actor === 0 ? 'OOP' : 'IP'}${actor === hero ? ' (you)' : ''}: ${step}`;
     });
   }

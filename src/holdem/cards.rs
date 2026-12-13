@@ -121,12 +121,92 @@ pub fn eval_best(cards: &[Card]) -> u32 {
     best
 }
 
+/// The same strength as `eval_best` for 5 to 7 cards, read straight from
+/// rank counts and per-suit rank bits instead of trying every five-card
+/// hand. Flop spots need it for thousands of final boards.
+pub fn eval_fast(cards: &[Card]) -> u32 {
+    let mut counts = [0u8; 13];
+    let mut suits = [0u16; 4];
+    for &c in cards {
+        counts[rank(c) as usize] += 1;
+        suits[suit(c) as usize] |= 1 << rank(c);
+    }
+    let all = suits[0] | suits[1] | suits[2] | suits[3];
+    // Ranks from the highest down, keeping those with `count` copies or more.
+    let ranks_with = |min: u8| (0..13u32).rev().filter(move |&r| counts[r as usize] >= min);
+    // The top `n` ranks in `mask`, leaving out `skip` ranks, packed 4 bits each.
+    let top = |mask: u16, n: usize, skip: &[u32]| {
+        (0..13u32).rev().filter(|&r| mask & (1 << r) != 0 && !skip.contains(&r)).take(n).fold(0u32, |acc, r| (acc << 4) | r)
+    };
+    let flush = suits.iter().copied().find(|m| m.count_ones() >= 5);
+
+    if let Some(high) = flush.and_then(straight_high) {
+        return (8 << 20) | high;
+    }
+    if let Some(q) = ranks_with(4).next() {
+        return (7 << 20) | (q << 4) | top(all, 1, &[q]);
+    }
+    let mut trips = ranks_with(3);
+    if let Some(t) = trips.next() {
+        // The best other rank with two or more cards completes a full house.
+        if let Some(p) = ranks_with(2).find(|&r| r != t) {
+            return (6 << 20) | (t << 4) | p;
+        }
+    }
+    if let Some(mask) = flush {
+        return (5 << 20) | top(mask, 5, &[]);
+    }
+    if let Some(high) = straight_high(all) {
+        return (4 << 20) | high;
+    }
+    if let Some(t) = ranks_with(3).next() {
+        return (3 << 20) | (t << 8) | top(all, 2, &[t]);
+    }
+    let mut pairs = ranks_with(2);
+    match (pairs.next(), pairs.next()) {
+        (Some(p1), Some(p2)) => (2 << 20) | (p1 << 8) | (p2 << 4) | top(all, 1, &[p1, p2]),
+        (Some(p), None) => (1 << 20) | (p << 12) | top(all, 3, &[p]),
+        _ => top(all, 5, &[]),
+    }
+}
+
+/// The highest straight in a set of ranks, by its top card (3 for A-2-3-4-5).
+fn straight_high(mask: u16) -> Option<u32> {
+    (4..13u32).rev().find(|&high| (mask >> (high - 4)) & 0x1F == 0x1F).or_else(|| (mask & 0x100F == 0x100F).then_some(3))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn eval(text: &str) -> u32 {
         eval_best(&parse_cards(text).unwrap())
+    }
+
+    /// The fast evaluator agrees with trying every five-card hand.
+    #[test]
+    fn fast_evaluation_matches_best_five() {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        for n in [5, 6, 7] {
+            for _ in 0..200_000 / n {
+                let mut cards = Vec::with_capacity(n);
+                while cards.len() < n {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    let c = (seed % 52) as Card;
+                    if !cards.contains(&c) {
+                        cards.push(c);
+                    }
+                }
+                assert_eq!(eval_fast(&cards), eval_best(&cards), "{:?}", cards.iter().map(|&c| card_name(c)).collect::<Vec<_>>());
+            }
+        }
+        // Rare hands, by hand: straight flushes, the wheel, quads, two trips.
+        for text in ["As Ks Qs Js Ts 2c 3d", "5h 4h 3h 2h Ah Kd Kc", "Ac 2d 3h 4s 5c Kd Qh", "9c 9d 9h 9s Ac Ad Ah", "8c 8d 8h 7c 7d 7h 2s", "Ac Kc Qc Jc 9c 8c 7c", "6c 5d 4h 3s 2c Ac Ad"] {
+            let cards = parse_cards(text).unwrap();
+            assert_eq!(eval_fast(&cards), eval_best(&cards), "{text}");
+        }
     }
 
     #[test]

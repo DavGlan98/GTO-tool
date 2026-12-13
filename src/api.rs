@@ -109,6 +109,7 @@ impl Api {
         let config = TreeConfig {
             pot: num("pot", "20")?,
             stack: num("stack", "90")?,
+            flop: street("flop_", "33", "")?,
             turn: street("turn_", "66", "")?,
             river: street("", "50,100", "100")?,
             max_raises: get("max_raises", "3").parse().map_err(|_| "Bad max_raises".to_string())?,
@@ -119,20 +120,13 @@ impl Api {
         // Drop the old solve first, so its memory can be reused.
         self.solver = None;
         let game = PostflopGame::new(&board, [&oop, &ip], config)?;
-        let memory = game.memory_needed();
-        if memory > MEMORY_LIMIT {
-            return Err(format!(
-                "This spot needs about {} MB, more than the {} MB limit. Use fewer bet sizes (especially on the turn), fewer raises, or narrower ranges.",
-                memory >> 20,
-                MEMORY_LIMIT >> 20
-            ));
-        }
         let combos = [game.weights[0].iter().sum::<f64>(), game.weights[1].iter().sum::<f64>()];
         let nodes = game.tree.nodes.len();
-        let river_cards = game.river_cards.len();
+        let deal_cards = game.deal_cards.len();
         let pot = number(game.pot());
-        // A turn spot can be solved split up: one instance for the turn and
-        // others for some river cards each (see `handle_binary`).
+        // A flop or turn spot can be solved split up: one instance for the
+        // first street and others for some cards of the first deal each (see
+        // `handle_binary`).
         let role = match get("role", "full") {
             "full" => Role::Full,
             "turn" => Role::Turn,
@@ -140,20 +134,41 @@ impl Api {
                 get("cards", "")
                     .split(',')
                     .filter(|c| !c.trim().is_empty())
-                    .map(|c| c.trim().parse().ok().filter(|&k| k < river_cards).ok_or(format!("Bad river card number: {c}")))
+                    .map(|c| c.trim().parse().ok().filter(|&k| k < deal_cards).ok_or(format!("Bad card number: {c}")))
                     .collect::<Result<_, _>>()?,
             ),
             other => return Err(format!("Unknown role: {other}")),
         };
-        if role != Role::Full && river_cards == 0 {
-            return Err("Only a turn spot can be split up".into());
+        if role != Role::Full && deal_cards == 0 {
+            return Err("Only a flop or turn spot can be split up".into());
+        }
+        // Each instance has its own memory, so the limit is per instance. A
+        // split solve's first instance ends up holding every strategy sum
+        // (half the learned data) once the others send theirs; each other
+        // instance holds the data for its own cards.
+        let memory = game.memory_needed();
+        let held = match &role {
+            Role::Full => memory,
+            Role::Turn => memory / 2,
+            Role::Rivers(ks) => memory / deal_cards.max(1) * ks.len(),
+        };
+        if held > MEMORY_LIMIT {
+            let limit = match role {
+                Role::Turn => 2 * MEMORY_LIMIT,
+                _ => MEMORY_LIMIT,
+            };
+            return Err(format!(
+                "This spot needs about {} MB, more than the {} MB limit. Use fewer bet sizes (especially on the earlier streets), fewer raises, or narrower ranges.",
+                memory >> 20,
+                limit >> 20
+            ));
         }
         let solver = PostflopSolver::with_role(game, role);
         // Only a full instance can measure itself.
         let exploitability = if *solver.role() == Role::Full { solver.exploitability() } else { f64::NAN };
         self.solver = Some(solver);
         Ok(format!(
-            ",\"combos\":[{},{}],\"nodes\":{nodes},\"river_cards\":{river_cards},\"pot\":{pot},\"memory_mb\":{},\"exploitability\":{}",
+            ",\"combos\":[{},{}],\"nodes\":{nodes},\"deal_cards\":{deal_cards},\"pot\":{pot},\"memory_mb\":{},\"exploitability\":{}",
             number(combos[0]),
             number(combos[1]),
             number((memory as f64 / 1048576.0 * 10.0).round() / 10.0),
@@ -459,7 +474,7 @@ impl Api {
         let at = solver.follow(&refs)?;
         let quoted: Vec<String> = line.iter().map(|l| string(l)).collect();
         let mut board = solver.game.board.clone();
-        board.extend(at.dealt);
+        board.extend(&at.dealt);
         let mut out = format!(",\"line\":[{}],\"actors\":{},\"board\":{}", quoted.join(","), actors(&at.actors), cards(&board));
         match &solver.game.tree.nodes[at.node] {
             Node::Decision { actions, put_in, .. } => {
@@ -631,7 +646,7 @@ mod tests {
         let spot = "solve_start\nboard=Ks7d2c9h\npot=20\nstack=90\noop=AK,KQ,99,77,QJs,T8s\nip=AA,KJ,TT,QTs,86s\n\
                     oop_bets=75\nip_bets=75\noop_raises=\nip_raises=\nturn_oop_bets=66\nturn_ip_bets=66";
         let mut turn = Api::default();
-        assert!(turn.handle(&format!("{spot}\nrole=turn")).contains("\"river_cards\":48"));
+        assert!(turn.handle(&format!("{spot}\nrole=turn")).contains("\"deal_cards\":48"));
         let shares = ["0,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30,32,34,36,38,40,42,44,46", "1,3,5,7,9,11,13,15,17,19,21,23,25,27,29,31,33,35,37,39,41,43,45,47"];
         let mut rivers: Vec<Api> = shares
             .iter()

@@ -58,3 +58,21 @@ export function actionColors(actions: string[]): string[] {
     return `rgb(${mix(242, 214)}, ${mix(170, 60)}, ${mix(90, 60)})`;
   });
 }
+
+const STREETS = ['Flop', 'Turn', 'River'];
+
+/**
+ * The street a line started on, from the board so far and who took each step
+ * of the line (null for a dealt card).
+ */
+export function startStreet(board: string[], actors: (number | null)[]): string {
+  const dealt = actors.filter((a) => a === null).length;
+  return STREETS[board.length - dealt - 3];
+}
+
+/** The street the dealt card at step `i` of the line opens: "Turn" or "River". */
+export function dealtStreet(board: string[], actors: (number | null)[], i: number): string {
+  const start = board.length - actors.filter((a) => a === null).length;
+  const before = actors.slice(0, i).filter((a) => a === null).length;
+  return STREETS[start + before - 2];
+}

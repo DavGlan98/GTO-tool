@@ -1,10 +1,13 @@
 //! The betting tree: every sequence of actions the players may take, given
-//! the allowed bet and raise sizes, across the turn and river.
+//! the allowed bet and raise sizes, from the flop, turn or river on.
 //!
 //! Player 0 is out of position (OOP) and acts first on each street; player 1
-//! is in position (IP). A spot starts on the turn (4 board cards) or the
-//! river (5). When turn betting ends with both players still in, a chance
-//! node deals the river card, and a separate river tree follows each card.
+//! is in position (IP). A spot starts on the flop (3 board cards), the turn
+//! (4) or the river (5). When a street's betting ends with both players
+//! still in, a chance node deals the next card, and a separate tree follows
+//! each card.
+
+use std::collections::HashMap;
 
 use super::cards::Card;
 
@@ -25,7 +28,9 @@ pub struct TreeConfig {
     pub pot: f64,
     /// Chips each player has behind when the spot starts.
     pub stack: f64,
-    /// Used only by spots that start on the turn.
+    /// Used only by spots that start on the flop.
+    pub flop: StreetSizes,
+    /// Used only by spots that start on the flop or turn.
     pub turn: StreetSizes,
     pub river: StreetSizes,
     /// The most bets and raises allowed on each street.
@@ -34,8 +39,18 @@ pub struct TreeConfig {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Street {
+    Flop,
     Turn,
     River,
+}
+
+impl Street {
+    fn next(self) -> Street {
+        match self {
+            Street::Flop => Street::Turn,
+            _ => Street::River,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -88,9 +103,9 @@ pub enum Node {
     /// `folder` gave up.
     Fold { folder: usize, put_in: [f64; 2] },
     /// Both players put in `put_in`, then cards are compared on final board
-    /// number `board` (see `PostflopGame`).
+    /// number `board`: the starting board plus `Tree::boards[board]`.
     Showdown { put_in: f64, board: usize },
-    /// The river card is dealt: child `k` follows card `cards[k]`.
+    /// The next card is dealt: child `k` follows card `cards[k]`.
     Chance { put_in: f64, cards: Vec<Card>, children: Vec<usize> },
     Decision { player: usize, put_in: [f64; 2], actions: Vec<Action>, children: Vec<usize> },
 }
@@ -100,53 +115,86 @@ pub struct Tree {
     pub config: TreeConfig,
     /// Node 0 is the root, OOP's first decision.
     pub nodes: Vec<Node>,
+    /// The cards dealt to reach each final board, in deal order: empty for
+    /// a spot that starts on the river.
+    pub boards: Vec<Vec<Card>>,
 }
 
 impl Tree {
-    /// `river_cards` are the cards that can come on the river for a spot that
-    /// starts on the turn; empty for a spot that starts on the river.
-    pub fn build(config: TreeConfig, river_cards: &[Card]) -> Tree {
-        let mut tree = Tree { config, nodes: Vec::new() };
-        let street = if river_cards.is_empty() { Street::River } else { Street::Turn };
-        let start = Spot { street, board: 0, put_in: [0.0, 0.0], street_start: 0.0, raises: 0 };
-        tree.add_decision(0, start, false, river_cards);
-        tree
+    /// Builds the tree for a spot starting on `street`, where `deck` holds
+    /// the cards not on the board (unused for a river spot).
+    pub fn build(config: TreeConfig, street: Street, deck: &[Card]) -> Tree {
+        let tree = Tree { config, nodes: Vec::new(), boards: Vec::new() };
+        let mut builder = Builder { tree, deck: deck.to_vec(), board_ids: HashMap::new() };
+        let start = Spot { street, dealt: [0; 2], n_dealt: 0, put_in: [0.0, 0.0], street_start: 0.0, raises: 0 };
+        builder.add_decision(0, start, false);
+        builder.tree
     }
+}
 
+/// Builds a tree, numbering final boards as it meets them.
+struct Builder {
+    tree: Tree,
+    deck: Vec<Card>,
+    board_ids: HashMap<Vec<Card>, usize>,
+}
+
+impl Builder {
     fn push(&mut self, node: Node) -> usize {
-        self.nodes.push(node);
-        self.nodes.len() - 1
+        self.tree.nodes.push(node);
+        self.tree.nodes.len() - 1
     }
 
-    /// Betting on the current street is over with both players in for `put_in`.
-    fn end_street(&mut self, spot: Spot, put_in: f64, river_cards: &[Card]) -> usize {
-        if spot.street == Street::River {
-            return self.push(Node::Showdown { put_in, board: spot.board });
+    fn board_id(&mut self, dealt: &[Card]) -> usize {
+        if let Some(&id) = self.board_ids.get(dealt) {
+            return id;
         }
-        let index = self.push(Node::Chance { put_in, cards: river_cards.to_vec(), children: vec![] });
-        let all_in = put_in >= self.config.stack - 1e-9;
-        let children = (0..river_cards.len())
-            .map(|k| {
-                if all_in {
-                    self.push(Node::Showdown { put_in, board: k })
-                } else {
-                    let river = Spot { street: Street::River, board: k, put_in: [put_in; 2], street_start: put_in, raises: 0 };
-                    self.add_decision(0, river, false, river_cards)
-                }
+        let id = self.tree.boards.len();
+        self.tree.boards.push(dealt.to_vec());
+        self.board_ids.insert(dealt.to_vec(), id);
+        id
+    }
+
+    /// Betting on the current street is over with both players in for
+    /// `put_in`: a showdown, or the next card. All-in players see the rest
+    /// of the cards dealt with no more betting.
+    fn end_street(&mut self, spot: Spot, put_in: f64) -> usize {
+        if spot.street == Street::River {
+            let board = self.board_id(spot.dealt());
+            return self.push(Node::Showdown { put_in, board });
+        }
+        let cards: Vec<Card> = self.deck.iter().copied().filter(|c| !spot.dealt().contains(c)).collect();
+        let index = self.push(Node::Chance { put_in, cards: cards.clone(), children: vec![] });
+        let all_in = put_in >= self.tree.config.stack - 1e-9;
+        let children = cards
+            .iter()
+            .map(|&card| {
+                let mut next = spot;
+                next.dealt[next.n_dealt] = card;
+                next.n_dealt += 1;
+                next.street = spot.street.next();
+                next.put_in = [put_in; 2];
+                next.street_start = put_in;
+                next.raises = 0;
+                if all_in { self.end_street(next, put_in) } else { self.add_decision(0, next, false) }
             })
             .collect();
-        if let Node::Chance { children: c, .. } = &mut self.nodes[index] {
+        if let Node::Chance { children: c, .. } = &mut self.tree.nodes[index] {
             *c = children;
         }
         index
     }
 
     /// `checked_to` is true when OOP checked and IP is now to act.
-    fn add_decision(&mut self, player: usize, spot: Spot, checked_to: bool, river_cards: &[Card]) -> usize {
+    fn add_decision(&mut self, player: usize, spot: Spot, checked_to: bool) -> usize {
         let put_in = spot.put_in;
         let index = self.push(Node::Decision { player, put_in, actions: vec![], children: vec![] });
-        let cfg = self.config.clone();
-        let sizes = if spot.street == Street::Turn { &cfg.turn } else { &cfg.river };
+        let cfg = self.tree.config.clone();
+        let sizes = match spot.street {
+            Street::Flop => &cfg.flop,
+            Street::Turn => &cfg.turn,
+            Street::River => &cfg.river,
+        };
         let opp = 1 - player;
         let facing = put_in[opp] > put_in[player];
         let mut actions = Vec::new();
@@ -156,13 +204,13 @@ impl Tree {
             actions.push(Action::Fold);
             children.push(self.push(Node::Fold { folder: player, put_in }));
             actions.push(Action::Call);
-            children.push(self.end_street(spot, put_in[opp], river_cards));
+            children.push(self.end_street(spot, put_in[opp]));
         } else {
             actions.push(Action::Check);
             let child = if checked_to {
-                self.end_street(spot, put_in[0], river_cards)
+                self.end_street(spot, put_in[0])
             } else {
-                self.add_decision(opp, spot, true, river_cards)
+                self.add_decision(opp, spot, true)
             };
             children.push(child);
         }
@@ -195,11 +243,11 @@ impl Tree {
                 let mut next = spot;
                 next.put_in[player] = to;
                 next.raises += 1;
-                children.push(self.add_decision(opp, next, false, river_cards));
+                children.push(self.add_decision(opp, next, false));
             }
         }
 
-        if let Node::Decision { actions: a, children: c, .. } = &mut self.nodes[index] {
+        if let Node::Decision { actions: a, children: c, .. } = &mut self.tree.nodes[index] {
             *a = actions;
             *c = children;
         }
@@ -211,12 +259,19 @@ impl Tree {
 #[derive(Clone, Copy)]
 struct Spot {
     street: Street,
-    /// Which final board a showdown below uses.
-    board: usize,
+    /// The cards dealt since the spot started.
+    dealt: [Card; 2],
+    n_dealt: usize,
     put_in: [f64; 2],
     /// What each player had put in when this street began.
     street_start: f64,
     raises: usize,
+}
+
+impl Spot {
+    fn dealt(&self) -> &[Card] {
+        &self.dealt[..self.n_dealt]
+    }
 }
 
 #[cfg(test)]
@@ -231,6 +286,7 @@ mod tests {
         TreeConfig {
             pot: 10.0,
             stack: 100.0,
+            flop: sizes(vec![0.33], vec![0.33], vec![], false),
             turn: sizes(vec![0.5], vec![0.5], vec![1.0], true),
             river: StreetSizes { bets: [vec![1.0], vec![0.5]], raises: [vec![1.0], vec![1.0]], all_in: true },
             max_raises: 3,
@@ -258,7 +314,7 @@ mod tests {
 
     #[test]
     fn sizes_and_all_in() {
-        let tree = Tree::build(config(), &[]);
+        let tree = Tree::build(config(), Street::River, &[]);
         assert_eq!(labels(&tree, 0), ["Check", "Bet 10", "All-in 100"]);
         let ip = child(&tree, 0, "Check");
         assert_eq!(labels(&tree, ip), ["Check", "Bet 5", "All-in 100"]);
@@ -275,7 +331,7 @@ mod tests {
         let mut cfg = config();
         cfg.stack = 1000.0;
         cfg.river.all_in = false;
-        let tree = Tree::build(cfg, &[]);
+        let tree = Tree::build(cfg, Street::River, &[]);
         let n = child(&tree, 0, "Bet 10");
         let n = child(&tree, n, "Raise 40");
         assert_eq!(labels(&tree, n), ["Fold", "Call", "Raise 130"]);
@@ -283,7 +339,7 @@ mod tests {
         assert_eq!(labels(&tree, n), ["Fold", "Call"]);
 
         // A raise bigger than the stack becomes all-in.
-        let tree = Tree::build(config(), &[]);
+        let tree = Tree::build(config(), Street::River, &[]);
         let n = child(&tree, 0, "Bet 10");
         let n = child(&tree, n, "Raise 40");
         assert_eq!(labels(&tree, n), ["Fold", "Call", "All-in 100"]);
@@ -291,7 +347,7 @@ mod tests {
 
     #[test]
     fn check_check_and_calls_end_at_showdown() {
-        let tree = Tree::build(config(), &[]);
+        let tree = Tree::build(config(), Street::River, &[]);
         let ip = child(&tree, 0, "Check");
         let end = child(&tree, ip, "Check");
         assert!(matches!(tree.nodes[end], Node::Showdown { put_in, board: 0 } if put_in == 0.0));
@@ -303,7 +359,7 @@ mod tests {
     #[test]
     fn turn_then_river() {
         // Two possible river cards are enough to see the structure: 2c, 3c.
-        let tree = Tree::build(config(), &[0, 4]);
+        let tree = Tree::build(config(), Street::Turn, &[0, 4]);
         assert_eq!(labels(&tree, 0), ["Check", "Bet 5", "All-in 100"]);
 
         // Bet 5, call: the river starts with 10 + 5 + 5 = 20 in the pot, and
@@ -323,6 +379,38 @@ mod tests {
         let facing = child(&tree, 0, "All-in 100");
         let chance = child(&tree, facing, "Call");
         let Node::Chance { children, .. } = &tree.nodes[chance] else { panic!("expected chance") };
+        assert!(children.iter().all(|&c| matches!(tree.nodes[c], Node::Showdown { put_in, .. } if put_in == 100.0)));
+        assert_eq!(tree.boards, [vec![0], vec![4]]);
+    }
+
+    #[test]
+    fn flop_then_turn_then_river() {
+        // Three cards left to deal from: 2c, 3c, 4c.
+        let tree = Tree::build(config(), Street::Flop, &[0, 4, 8]);
+        assert_eq!(labels(&tree, 0), ["Check", "Bet 3.3"]);
+        let ip = child(&tree, 0, "Check");
+        let turn_deal = child(&tree, ip, "Check");
+        let Node::Chance { cards, .. } = &tree.nodes[turn_deal] else { panic!("expected the turn deal") };
+        assert_eq!(cards, &[0, 4, 8]);
+        // On the 3c turn, the river can be 2c or 4c.
+        let turn = child(&tree, turn_deal, "3c");
+        assert_eq!(labels(&tree, turn), ["Check", "Bet 5", "All-in 100"]);
+        let ip = child(&tree, turn, "Check");
+        let river_deal = child(&tree, ip, "Check");
+        let Node::Chance { cards, .. } = &tree.nodes[river_deal] else { panic!("expected the river deal") };
+        assert_eq!(cards, &[0, 8]);
+        let river = child(&tree, river_deal, "4c");
+        let ip = child(&tree, river, "Check");
+        let end = child(&tree, ip, "Check");
+        let Node::Showdown { board, .. } = tree.nodes[end] else { panic!("expected a showdown") };
+        assert_eq!(tree.boards[board], [4, 8]);
+        // Six runouts, each one board, however many lines reach it.
+        assert_eq!(tree.boards.len(), 6);
+
+        // All-in on the turn: both cards still come, then a showdown.
+        let facing = child(&tree, turn, "All-in 100");
+        let river_deal = child(&tree, facing, "Call");
+        let Node::Chance { children, .. } = &tree.nodes[river_deal] else { panic!("expected the river deal") };
         assert!(children.iter().all(|&c| matches!(tree.nodes[c], Node::Showdown { put_in, .. } if put_in == 100.0)));
     }
 }

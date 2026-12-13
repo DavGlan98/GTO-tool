@@ -2,11 +2,12 @@
 // responsive while it works. Solving happens in steps; between steps the
 // worker reports progress and can receive other requests or a stop.
 //
-// A turn spot is solved split up when the device has several cores: this
-// worker's instance takes the turn, and helper workers (river.worker.ts)
-// each take some of the river cards. Every pass, this worker sends the
-// helpers both players' reach where the river is dealt, adds up the values
-// they send back, and finishes the turn with them. When solving ends, it
+// A flop or turn spot is solved split up when the device has several cores:
+// this worker's instance takes the first street, and helper workers
+// (river.worker.ts) each take some of the cards of the first deal, with
+// everything after them. Every pass, this worker sends the helpers both
+// players' reach where that card is dealt, adds up the values they send
+// back, and finishes the first street with them. When solving ends, it
 // collects the helpers' strategies so it holds the whole solution.
 
 import wasmUrl from './solver.wasm?url';
@@ -100,7 +101,7 @@ self.onmessage = async (event: MessageEvent) => {
     stopRequested = false;
     let reply;
     try {
-      reply = helperCount() >= 2 && boardSize(msg.start) === 4 ? await solveSplit(w, msg) : await solveWhole(w, msg);
+      reply = helperCount() >= 2 && boardSize(msg.start) <= 4 ? await solveSplit(w, msg) : await solveWhole(w, msg);
     } catch (e) {
       reply = { ok: false, error: (e as Error).message };
     }
@@ -173,11 +174,11 @@ async function solveWhole(w: Exports, msg: any): Promise<any> {
   return progress;
 }
 
-/** Solves a turn spot with helper workers taking the rivers. */
+/** Solves a flop or turn spot with helper workers taking the first deal's cards. */
 async function solveSplit(w: Exports, msg: any): Promise<any> {
   const start = callText(w, `${msg.start}\nrole=turn`);
   if (!start.ok) return start;
-  const cards: number = start.river_cards;
+  const cards: number = start.deal_cards;
   const count = Math.min(helperCount(), cards);
   // Deal the river cards out in turn, so each helper gets every suit.
   const shares = Array.from({ length: count }, (_, h) =>

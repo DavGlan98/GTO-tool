@@ -34,6 +34,8 @@ Needs Rust (https://rustup.rs).
         --oop "AK,KQ,77,44,QJs,JTs" --ip "AA,KJ+,QQ" --bets "33,75"
     cargo run --release -- turn           # solve a turn spot and every river after it
     cargo run --release -- turn --line "Check,Check,Qh"   # OOP on the Qh river
+    cargo run --release -- flop --oop "AK,KQ,99,77,QJs,T8s" --ip "AA,KJ,TT,QTs,86s" \
+        --pot 20 --stack 90 --flop-bets 33 --turn-bets 66 --bets 75 --raises ""
     cargo run --release -- kuhn           # solve Kuhn poker with CFR+
     cargo run --release -- kuhn --algo cfr --iters 1000000
     cargo run --release -- leduc          # solve Leduc hold'em (round 1 shown)
@@ -71,20 +73,27 @@ stopgap until the tool solves preflop itself.
   - `presets.rs`: the named ranges in `ranges/`
   - `tree.rs`: the betting tree from bet and raise sizes
   - `view.rs`: the strategy at one point of the hand, per hand class
-  - `postflop.rs`: the turn and river solver (Discounted CFR over whole
-    ranges at once, with a chance node for the river card), tested against
-    the polarized-river toy game's exact solution, exact all-in equity, and
-    the average of 48 separately solved rivers. Turn spots solve their
-    rivers in parallel: on threads natively, and in the browser on helper
-    web workers (`web/src/lib/river.worker.ts`) that trade reach and
-    values with the main solver worker every pass
+  - `postflop.rs`: the flop, turn and river solver (Discounted CFR over
+    whole ranges at once, with a chance node for each card dealt), tested
+    against the polarized-river toy game's exact solution, exact all-in
+    equity, and the average of separately solved rivers (for a turn) or
+    turns (for a flop). Flop and turn spots solve the cards of the first deal
+    in parallel: on threads natively, and in the browser on helper web
+    workers (`web/src/lib/river.worker.ts`) that trade reach and values with
+    the main solver worker every pass
+
+Flop spots are large: every turn and river is solved. With narrow ranges
+and one size per street a flop solves in the browser in about 20 seconds;
+with full preflop ranges it needs well over a gigabyte and takes minutes
+per hundred iterations. The browser allows about 1 GB per solver instance
+(2 GB in all when the spot is split across helpers).
 
 ## Roadmap
 
 1. Kuhn poker (done)
 2. Leduc hold'em (done)
 3. River solver for no-limit hold'em (done)
-4. Turn and flop solving, with performance work (turn done, with parallel
-   rivers; next: flop)
+4. Turn and flop solving, with performance work (done; next speed-ups:
+   suit isomorphism and bigger-range flops)
 5. Batch-solve a library of common spots
-6. Trainer front end (web app with turn and river solver, strategy browser and trainer)
+6. Trainer front end (web app with flop, turn and river solver, strategy browser and trainer)

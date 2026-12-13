@@ -27,7 +27,7 @@ pub struct NodeView {
     pub player: Option<usize>,
     /// How the hand ended, if it did: "fold" or "showdown".
     pub ended: Option<&'static str>,
-    /// The board so far, with the river once it is dealt.
+    /// The board so far, with any cards dealt along the line.
     pub board: Vec<Card>,
     /// Who took each step of the line: 0 or 1, or `None` for a dealt card.
     pub actors: Vec<Option<usize>>,
@@ -47,7 +47,7 @@ pub fn node_view(solver: &PostflopSolver, line: &[&str]) -> Result<NodeView, Str
     let game = &solver.game;
     let base_pot = game.tree.config.pot;
     let mut board = game.board.clone();
-    board.extend(at.dealt);
+    board.extend(&at.dealt);
     let mut view = NodeView {
         player: None,
         ended: None,
@@ -82,7 +82,7 @@ pub fn node_view(solver: &PostflopSolver, line: &[&str]) -> Result<NodeView, Str
     let labels: Vec<String> = actions.iter().map(|a| a.label()).collect();
     let n_actions = labels.len();
     let reach = &at.reach;
-    let strength = game.strengths(p, at.board);
+    let strength = game.strengths(p, &at.dealt);
 
     // A hand's weight here: how often the player still holds it, times how
     // often the opponent still holds something it does not block.

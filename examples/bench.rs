@@ -17,6 +17,7 @@ fn main() {
     let config = TreeConfig {
         pot: 5.5,
         stack: 97.5,
+        flop: StreetSizes::default(),
         turn: sizes(vec![0.66], vec![]),
         river: sizes(vec![0.33, 0.75, 1.5], vec![1.0]),
         max_raises: 3,

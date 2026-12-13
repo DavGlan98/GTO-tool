@@ -19,6 +19,9 @@
   let oopBets = $state('33, 75, 150');
   let ipBets = $state('33, 75, 150');
   let raises = $state('100');
+  let flopOopBets = $state('33');
+  let flopIpBets = $state('33');
+  let flopRaises = $state('');
   let turnOopBets = $state('66');
   let turnIpBets = $state('66');
   let turnRaises = $state('');
@@ -32,7 +35,6 @@
   let error = $state('');
   let progress: Progress | null = $state(null);
   let solvedPot = $state(0);
-  let solvedBoard: string[] = $state([]);
   let solveCount = $state(0);
   let tab = $state<'strategy' | 'trainer'>('strategy');
   let solvedSettings = $state('');
@@ -40,7 +42,23 @@
   let view: NodeView | null = $state(null);
 
   const settings = $derived(
-    JSON.stringify([board, pot, stack, ranges, oopBets, ipBets, raises, turnOopBets, turnIpBets, turnRaises, allIn, maxRaises]),
+    JSON.stringify([
+      board,
+      pot,
+      stack,
+      ranges,
+      oopBets,
+      ipBets,
+      raises,
+      flopOopBets,
+      flopIpBets,
+      flopRaises,
+      turnOopBets,
+      turnIpBets,
+      turnRaises,
+      allIn,
+      maxRaises,
+    ]),
   );
   const stale = $derived(status === 'done' && settings !== solvedSettings);
 
@@ -50,8 +68,8 @@
 
   async function solve() {
     error = '';
-    if (board.length !== 4 && board.length !== 5) {
-      error = 'Pick four board cards for a turn spot, or five for the river.';
+    if (board.length < 3) {
+      error = 'Pick three board cards for a flop spot, four for the turn, or five for the river.';
       return;
     }
     status = 'solving';
@@ -72,6 +90,11 @@
           oop_raises: raises,
           ip_raises: raises,
           allin: allIn ? 'yes' : 'no',
+          flop_oop_bets: flopOopBets,
+          flop_ip_bets: flopIpBets,
+          flop_oop_raises: flopRaises,
+          flop_ip_raises: flopRaises,
+          flop_allin: allIn ? 'yes' : 'no',
           turn_oop_bets: turnOopBets,
           turn_ip_bets: turnIpBets,
           turn_oop_raises: turnRaises,
@@ -84,7 +107,6 @@
         (p) => (progress = p),
       );
       solvedPot = pot;
-      solvedBoard = [...board];
       solveCount += 1;
       solvedSettings = snapshot;
       status = 'done';
@@ -109,7 +131,7 @@
 
 <header class="top">
   <h1>♠ GTO Tool</h1>
-  <span class="muted">Heads-up no-limit hold'em turn and river solver · runs entirely in your browser</span>
+  <span class="muted">Heads-up no-limit hold'em postflop solver · runs entirely in your browser</span>
 </header>
 
 <main>
@@ -117,7 +139,9 @@
     <div class="panel">
       <h3>Board</h3>
       <BoardPicker bind:board />
-      <p class="muted small">Four cards to start on the turn (every river is solved too), five to start on the river.</p>
+      <p class="muted small">
+        Three cards to start on the flop, four for the turn, five for the river. Every later card is solved too.
+      </p>
     </div>
 
     <div class="panel">
@@ -141,12 +165,27 @@
         <RangeEditor {engine} {presets} bind:text={ranges.ip} />
       {/if}
       <p class="muted small">
-        Enter what each player holds at the start of the spot. The preflop presets are a rough start: by the turn and
-        river, ranges are usually much narrower.
+        Enter what each player holds at the start of the spot. The preflop presets are a rough start: after the flop,
+        ranges are usually much narrower.
       </p>
     </div>
 
-    {#if board.length === 4}
+    {#if board.length === 3}
+      <div class="panel">
+        <h3>Flop bet sizes <span class="muted small">(% of pot)</span></h3>
+        <div class="fields">
+          <label>OOP bets <input bind:value={flopOopBets} /></label>
+          <label>IP bets <input bind:value={flopIpBets} /></label>
+          <label>Raises <input bind:value={flopRaises} placeholder="none" /></label>
+        </div>
+        <p class="muted small">
+          A flop spot solves every turn and river too, so it is large: keep to one or two sizes per street, few raises,
+          and narrow ranges. A spot too big for your browser says so before solving.
+        </p>
+      </div>
+    {/if}
+
+    {#if board.length === 3 || board.length === 4}
       <div class="panel">
         <h3>Turn bet sizes <span class="muted small">(% of pot)</span></h3>
         <div class="fields">
@@ -159,7 +198,7 @@
     {/if}
 
     <div class="panel">
-      <h3>{board.length === 4 ? 'River bet sizes' : 'Bet sizes'} <span class="muted small">(% of pot)</span></h3>
+      <h3>{board.length < 5 ? 'River bet sizes' : 'Bet sizes'} <span class="muted small">(% of pot)</span></h3>
       <div class="fields">
         <label>OOP bets <input bind:value={oopBets} /></label>
         <label>IP bets <input bind:value={ipBets} /></label>
@@ -217,7 +256,7 @@
         <button class:active={tab === 'trainer'} onclick={() => (tab = 'trainer')}>Trainer</button>
       </div>
       {#if tab === 'strategy'}
-        <StrategyView {view} {line} {navigate} turn={solvedBoard.length === 4} />
+        <StrategyView {view} {line} {navigate} />
       {:else}
         {#key solveCount}
           <TrainerView {engine} />
