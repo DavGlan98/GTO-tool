@@ -35,3 +35,122 @@ max_iterations=600
 # Flops spread over the textures: high, middle and low; rainbow, two-tone and
 # monotone; connected, paired and broadway.
 boards=Ah7c2d, AsTs4d, AdKc5s, As4c3d, Ks7d2c, KdJs9d, KcQdJs, KsKd6c, Qs8d4c, QhTd6h, JcTh8d, Td9d3s, Th6c2s, 9h8c6d, 8h7h2s, 7d5c2h, 6s5s3d, 7h7d3s, Ks9s4s, 8c6c3c
+
+# The other groups use the same 20 flops, so matchups can be compared.
+
+[co-vs-bb-srp]
+title=CO open vs BB call · single-raised pot · 100bb
+# CO opens 2.5bb, the SB folds and the BB calls.
+pot=5.5
+stack=97.5
+oop=@bb-call-vs-co
+ip=@co-rfi
+max_raises=3
+# The same tree as btn-vs-bb-srp.
+flop_oop_bets=
+flop_ip_bets=33
+flop_oop_raises=100
+flop_ip_raises=
+flop_allin=no
+turn_oop_bets=66
+turn_ip_bets=66
+turn_oop_raises=
+turn_ip_raises=
+turn_allin=no
+oop_bets=75
+ip_bets=75
+oop_raises=
+ip_raises=
+allin=yes
+target=0.5
+max_iterations=600
+boards=Ah7c2d, AsTs4d, AdKc5s, As4c3d, Ks7d2c, KdJs9d, KcQdJs, KsKd6c, Qs8d4c, QhTd6h, JcTh8d, Td9d3s, Th6c2s, 9h8c6d, 8h7h2s, 7d5c2h, 6s5s3d, 7h7d3s, Ks9s4s, 8c6c3c
+
+[btn-vs-sb-srp]
+title=BTN open vs SB call · single-raised pot · 100bb
+# BTN opens 2.5bb, the SB calls and the BB folds.
+pot=6
+stack=97.5
+oop=@sb-call-vs-btn
+ip=@btn-rfi
+max_raises=3
+# The same tree as btn-vs-bb-srp.
+flop_oop_bets=
+flop_ip_bets=33
+flop_oop_raises=100
+flop_ip_raises=
+flop_allin=no
+turn_oop_bets=66
+turn_ip_bets=66
+turn_oop_raises=
+turn_ip_raises=
+turn_allin=no
+oop_bets=75
+ip_bets=75
+oop_raises=
+ip_raises=
+allin=yes
+target=0.5
+max_iterations=600
+boards=Ah7c2d, AsTs4d, AdKc5s, As4c3d, Ks7d2c, KdJs9d, KcQdJs, KsKd6c, Qs8d4c, QhTd6h, JcTh8d, Td9d3s, Th6c2s, 9h8c6d, 8h7h2s, 7d5c2h, 6s5s3d, 7h7d3s, Ks9s4s, 8c6c3c
+
+[sb-vs-btn-3bp]
+title=SB 3-bet vs BTN call · 3-bet pot · 100bb
+# BTN opens 2.5bb, the SB 3-bets to 10bb, the BB folds and the BTN calls.
+# Both ranges are PokerStrategy's, which give no 3-bet size; 4 times the open
+# is usual out of position.
+pot=21
+stack=90
+oop=@sb-3bet-vs-btn
+ip=@btn-call-vs-sb-3bet
+max_raises=3
+# Flop: the 3-bettor, first to act, c-bets a third of the pot and the caller
+# can raise; checked to, the caller can bet a third. At this stack-to-pot ratio
+# (about 4) the river bet is close to all-in.
+flop_oop_bets=33
+flop_ip_bets=33
+flop_oop_raises=
+flop_ip_raises=100
+flop_allin=no
+turn_oop_bets=66
+turn_ip_bets=66
+turn_oop_raises=
+turn_ip_raises=
+turn_allin=no
+oop_bets=75
+ip_bets=75
+oop_raises=
+ip_raises=
+allin=yes
+target=0.5
+max_iterations=600
+boards=Ah7c2d, AsTs4d, AdKc5s, As4c3d, Ks7d2c, KdJs9d, KcQdJs, KsKd6c, Qs8d4c, QhTd6h, JcTh8d, Td9d3s, Th6c2s, 9h8c6d, 8h7h2s, 7d5c2h, 6s5s3d, 7h7d3s, Ks9s4s, 8c6c3c
+
+[bb-vs-co-3bp]
+title=BB 3-bet vs CO call · 3-bet pot · 100bb
+# CO opens 2.5bb, the SB folds, the BB 3-bets to 10bb and the CO calls.
+# Both ranges are PokerStrategy's; see sb-vs-btn-3bp on the 3-bet size.
+pot=20.5
+stack=90
+oop=@bb-3bet-vs-co
+ip=@co-call-vs-bb-3bet
+max_raises=3
+# The same tree as sb-vs-btn-3bp.
+flop_oop_bets=33
+flop_ip_bets=33
+flop_oop_raises=
+flop_ip_raises=100
+flop_allin=no
+turn_oop_bets=66
+turn_ip_bets=66
+turn_oop_raises=
+turn_ip_raises=
+turn_allin=no
+oop_bets=75
+ip_bets=75
+oop_raises=
+ip_raises=
+allin=yes
+target=0.5
+max_iterations=600
+boards=Ah7c2d, AsTs4d, AdKc5s, As4c3d, Ks7d2c, KdJs9d, KcQdJs, KsKd6c, Qs8d4c, QhTd6h, JcTh8d, Td9d3s, Th6c2s, 9h8c6d, 8h7h2s, 7d5c2h, 6s5s3d, 7h7d3s, Ks9s4s, 8c6c3c
