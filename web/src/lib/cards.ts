@@ -15,6 +15,13 @@ export function gridClass(row: number, col: number): string {
   return row < col ? `${a}${b}s` : `${b}${a}o`;
 }
 
+/** The grid class of two cards: ["Ah", "Kd"] is "AKo". */
+export function handClass(cards: string[]): string {
+  const [a, b] = [...cards].sort((x, y) => RANKS.indexOf(x[0]) - RANKS.indexOf(y[0]));
+  if (a[0] === b[0]) return a[0] + b[0];
+  return `${a[0]}${b[0]}${a[1] === b[1] ? 's' : 'o'}`;
+}
+
 /** Number of card combinations in a class: 6 pairs, 4 suited, 12 offsuit. */
 export function classCombos(cls: string): number {
   if (cls.length === 2) return 6;

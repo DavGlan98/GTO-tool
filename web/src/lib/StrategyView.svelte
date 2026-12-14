@@ -19,13 +19,31 @@
     line,
     navigate,
     dealNote = '',
-  }: { view: NodeView; line: string[]; navigate: (line: string[]) => void; dealNote?: string } = $props();
+    explore = true,
+    names = ['OOP', 'IP'],
+    taken = null,
+    mark = null,
+  }: {
+    view: NodeView;
+    line: string[];
+    navigate: (line: string[]) => void;
+    dealNote?: string;
+    /** False to show one decision only: no breadcrumbs, no following actions. */
+    explore?: boolean;
+    /** What to call [OOP, IP]. */
+    names?: [string, string];
+    /** The action actually taken here, to highlight. */
+    taken?: string | null;
+    /** A hand class to outline, and to show in the side panel when nothing is hovered. */
+    mark?: string | null;
+  } = $props();
 
   const colors = $derived(actionColors(view.actions));
   const byClass = $derived(Object.fromEntries(view.classes.map((c) => [c.class, c])) as Record<string, ClassStrategy>);
-  const who = $derived(view.player === 0 ? 'OOP' : 'IP');
+  const who = $derived(view.player === 0 ? names[0] : names[1]);
   let hovered: string | null = $state(null);
-  const detail = $derived(hovered ? byClass[hovered] : undefined);
+  const shown = $derived(hovered ?? mark);
+  const detail = $derived(shown ? byClass[shown] : undefined);
   const dealing = $derived(view.deal.length > 0);
   // The street the next card opens: the turn after the flop, else the river.
   const nextStreet = $derived(view.board.length === 3 ? 'turn' : 'river');
@@ -41,6 +59,7 @@
 </script>
 
 <div class="strategy">
+  {#if explore}
   <nav class="crumbs">
     <button class="crumb" class:current={line.length === 0} onclick={() => navigate([])}>{startStreet(view.board, view.actors)}</button>
     {#each line as step, i}
@@ -55,6 +74,7 @@
       {/each}
     </span>
   </nav>
+  {/if}
 
   {#if dealing}
     <div class="deal">
@@ -95,7 +115,13 @@
 
     <div class="actions">
       {#each view.actions as action, i}
-        <button class="action" onclick={() => navigate([...line, action])} title="Follow this line">
+        <button
+          class="action"
+          class:taken={taken === action}
+          disabled={!explore}
+          onclick={() => navigate([...line, action])}
+          title={explore ? 'Follow this line' : taken === action ? 'What was played' : ''}
+        >
           <span class="swatch" style:background={colors[i]}></span>
           <span class="name">{action}</span>
           <span class="freq">{percent(view.overall[i])}</span>
@@ -118,7 +144,14 @@
             {#each Array(13) as _, col}
               {@const cls = gridClass(row, col)}
               {@const c = byClass[cls]}
-              <div class="cell" class:empty={!c} role="gridcell" tabindex="-1" onpointerenter={() => (hovered = cls)}>
+              <div
+                class="cell"
+                class:empty={!c}
+                class:mark={cls === mark}
+                role="gridcell"
+                tabindex="-1"
+                onpointerenter={() => (hovered = cls)}
+              >
                 {#if c}
                   <div class="bars" style:height="{Math.min(1, c.combos / classCombos(cls)) * 100}%">
                     {#each c.freqs as f, i}
@@ -143,15 +176,15 @@
                 <span class="freq">{percent(detail.freqs[i])}</span>
               </div>
             {/each}
-          {:else if hovered}
-            <h3>{hovered}</h3>
+          {:else if shown}
+            <h3>{shown}</h3>
             <p class="muted">Not in {who}'s range at this point.</p>
           {:else}
             <p class="muted">
               Hover a hand to see its strategy. Bar colours show how often each action is taken; bar height shows how
               much of the hand is still in {who}'s range here.
             </p>
-            <p class="muted">Click an action above to see what happens next.</p>
+            {#if explore}<p class="muted">Click an action above to see what happens next.</p>{/if}
           {/if}
         </aside>
       </div>
@@ -263,6 +296,18 @@
     background: #161b26;
     border-radius: 2px;
     overflow: hidden;
+  }
+  .cell.mark {
+    outline: 2px solid #fff;
+    outline-offset: -2px;
+    z-index: 1;
+  }
+  .action.taken {
+    border-color: #fff;
+  }
+  .action:disabled {
+    cursor: default;
+    opacity: 1;
   }
   .cell.empty span {
     color: #3c4558;

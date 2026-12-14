@@ -59,6 +59,7 @@ impl Api {
             "deal" => self.deal(&params),
             "answer" => self.answer(&params),
             "subgame" => self.subgame(&params),
+            "review" => self.review(&params),
             other => Err(format!("Unknown command: {other}")),
         };
         match result {
@@ -113,8 +114,14 @@ impl Api {
             get(k, default).parse().map_err(|_| format!("Bad number for {k}: {}", get(k, default)))
         };
         let board = parse_cards(get("board", ""))?;
-        let oop = presets::resolve(get("oop", "")).map_err(|e| format!("OOP range: {e}"))?;
-        let ip = presets::resolve(get("ip", "")).map_err(|e| format!("IP range: {e}"))?;
+        let mut oop = presets::resolve(get("oop", "")).map_err(|e| format!("OOP range: {e}"))?;
+        let mut ip = presets::resolve(get("ip", "")).map_err(|e| format!("IP range: {e}"))?;
+        for (p, range) in [&mut oop, &mut ip].into_iter().enumerate() {
+            if let Some(hand) = kept_hand(params, p)? {
+                let w = range.weights.entry(hand).or_insert(0.0);
+                *w = w.max(KEEP_WEIGHT);
+            }
+        }
         // River sizes keep their plain names; turn sizes add "turn_".
         let street = |prefix: &str, bets: &'static str, raises: &'static str| -> Result<StreetSizes, String> {
             let key = |k: &str| format!("{prefix}{k}");
@@ -253,7 +260,17 @@ impl Api {
         let solver = self.solver()?;
         let line = split_line(params);
         let refs: Vec<&str> = line.iter().map(String::as_str).collect();
-        let sub = solver.subgame(&refs)?;
+        let mut sub = solver.subgame(&refs)?;
+        for (p, range) in sub.ranges.iter_mut().enumerate() {
+            let Some(hand) = kept_hand(params, p)? else { continue };
+            if sub.board.contains(&hand[0]) || sub.board.contains(&hand[1]) {
+                continue;
+            }
+            match range.iter_mut().find(|(h, _)| *h == hand) {
+                Some((_, w)) => *w = w.max(KEEP_WEIGHT),
+                None => range.push((hand, KEEP_WEIGHT)),
+            }
+        }
         if sub.ranges.iter().any(Vec::is_empty) {
             return Err("The solution never reaches this point".into());
         }
@@ -443,6 +460,23 @@ fn hand_name(hand: Hand) -> String {
     card_name(hand[0]) + &card_name(hand[1])
 }
 
+/// The weight a hand kept for review gets when its range lacks it: enough
+/// for the solver to learn its strategy and values, too little to change
+/// anyone's play.
+const KEEP_WEIGHT: f64 = 0.001;
+
+/// The hand `keep_oop` or `keep_ip` names for `player`, if any: the hand a
+/// reviewed hand's hero holds, which stays in their range even where the
+/// solution would not play it, so it can always be analysed.
+fn kept_hand(params: &HashMap<&str, &str>, player: usize) -> Result<Option<Hand>, String> {
+    let key = if player == 0 { "keep_oop" } else { "keep_ip" };
+    let Some(text) = params.get(key).copied().filter(|t| !t.is_empty()) else { return Ok(None) };
+    match parse_cards(text)?[..] {
+        [a, b] if a != b => Ok(Some(make_hand(a, b))),
+        _ => Err(format!("Bad {key}: {text}")),
+    }
+}
+
 impl Api {
     fn find_hand(&self, player: usize, text: &str) -> Result<usize, String> {
         let cards = parse_cards(text)?;
@@ -509,47 +543,95 @@ impl Api {
         let (hero, hands) = self.trainer_hands(params)?;
         let mut line: Vec<String> = split_line(params);
         let refs: Vec<&str> = line.iter().map(String::as_str).collect();
-        let detail = solver.hand_detail(&refs, hands[hero])?;
-        if detail.player != hero {
+        if self.actor(&refs)? != Some(hero) {
             return Err("It is not the hero's turn".into());
         }
-        let node = solver.follow(&refs)?.node;
-        let Node::Decision { actions, put_in, .. } = &solver.game.tree.nodes[node] else { unreachable!() };
-        let labels: Vec<String> = actions.iter().map(|a| a.label()).collect();
         let action = params.get("action").copied().unwrap_or("");
-        let chosen = labels.iter().position(|l| l == action).ok_or(format!("No action {action} here"))?;
-        let pot = solver.game.pot() + put_in[0] + put_in[1];
-        let best_ev = detail.evs.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        let loss = best_ev - detail.evs[chosen];
-        let loss_pct = loss / pot * 100.0;
-        let best_freq = detail.freqs.iter().cloned().fold(0.0, f64::max);
-        // Frequencies mean nothing for a hand the solution never brings here.
-        let grade = if detail.reached < 0.02 {
-            grade(loss_pct, 0.0, 0.0)
-        } else {
-            grade(loss_pct, detail.freqs[chosen], best_freq)
-        };
+        let (report, chosen) = self.hand_report(&refs, hands[hero], Some(action))?;
 
-        line.push(labels[chosen].clone());
+        line.push(chosen.expect("an action was given"));
         let refs: Vec<&str> = line.iter().map(String::as_str).collect();
         let mut rng = Self::rng(params);
         line.extend(solver.play_on(&refs, hands, hero, |p| rng.pick(p))?);
+        Ok(format!(",\"graded\":{report}{}", self.trainer_state(&line, hands, hero)?))
+    }
 
+    /// Who acts after `line`: `None` at a dealt card or the end of the hand.
+    fn actor(&self, line: &[&str]) -> Result<Option<usize>, String> {
+        let solver = self.solver()?;
+        Ok(match &solver.game.tree.nodes[solver.follow(line)?.node] {
+            Node::Decision { player, .. } => Some(*player),
+            _ => None,
+        })
+    }
+
+    /// One hand's options at the decision after `line`, as a JSON object:
+    /// the actions, how often the solution takes each with this hand, and
+    /// each one's EV for it. With `action`, also what choosing it gives up
+    /// against the best action and its grade, and the action's label.
+    fn hand_report(&self, line: &[&str], hand: usize, action: Option<&str>) -> Result<(String, Option<String>), String> {
+        let solver = self.solver()?;
+        let detail = solver.hand_detail(line, hand)?;
+        let node = solver.follow(line)?.node;
+        let Node::Decision { actions, put_in, .. } = &solver.game.tree.nodes[node] else { unreachable!() };
+        let labels: Vec<String> = actions.iter().map(|a| a.label()).collect();
+        let pot = solver.game.pot() + put_in[0] + put_in[1];
         let freqs: Vec<String> = detail.freqs.iter().map(|&f| number(f)).collect();
         let evs: Vec<String> = detail.evs.iter().map(|&e| number(e)).collect();
         let quoted: Vec<String> = labels.iter().map(|l| string(l)).collect();
-        Ok(format!(
-            ",\"graded\":{{\"actions\":[{}],\"chosen\":{chosen},\"freqs\":[{}],\"evs\":[{}],\"loss\":{},\"loss_pct\":{},\"grade\":{},\"reached\":{},\"pot\":{}}}{}",
+        // The hand's weight in its range when the spot starts: about
+        // KEEP_WEIGHT for a hand kept in only for review.
+        let weight = solver.game.weights[detail.player][hand];
+        let mut json = format!(
+            "{{\"player\":{},\"actions\":[{}],\"freqs\":[{}],\"evs\":[{}],\"reached\":{},\"weight\":{},\"pot\":{}",
+            detail.player,
             quoted.join(","),
             freqs.join(","),
             evs.join(","),
-            number(loss),
-            number(loss_pct),
-            string(grade),
             number(detail.reached),
+            number(weight),
             number(pot),
-            self.trainer_state(&line, hands, hero)?
-        ))
+        );
+        let mut label = None;
+        if let Some(action) = action {
+            let chosen = labels.iter().position(|l| l == action).ok_or(format!("No action {action} here"))?;
+            let best_ev = detail.evs.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            let loss = best_ev - detail.evs[chosen];
+            let loss_pct = loss / pot * 100.0;
+            let best_freq = detail.freqs.iter().cloned().fold(0.0, f64::max);
+            // Frequencies mean nothing for a hand the solution never brings
+            // here, or holds only because a review kept it in.
+            let grade = if detail.reached < 0.02 || weight < 2.0 * KEEP_WEIGHT {
+                grade(loss_pct, 0.0, 0.0)
+            } else {
+                grade(loss_pct, detail.freqs[chosen], best_freq)
+            };
+            write!(
+                json,
+                ",\"chosen\":{chosen},\"loss\":{},\"loss_pct\":{},\"grade\":{}",
+                number(loss),
+                number(loss_pct),
+                string(grade)
+            )
+            .unwrap();
+            label = Some(labels[chosen].clone());
+        }
+        json.push('}');
+        Ok((json, label))
+    }
+
+    /// For hand review: how one exact hand (`hand`, e.g. "AhKd") does at the
+    /// decision after `line`, for whoever acts there, and with `action` how
+    /// that choice compares. The hand must be in that player's range: solve
+    /// with `keep_oop` or `keep_ip` to make sure it is.
+    fn review(&self, params: &HashMap<&str, &str>) -> Result<String, String> {
+        let line = split_line(params);
+        let refs: Vec<&str> = line.iter().map(String::as_str).collect();
+        let player = self.actor(&refs)?.ok_or("No one acts at this point")?;
+        let hand = self.find_hand(player, params.get("hand").copied().unwrap_or(""))?;
+        let action = params.get("action").copied().filter(|a| !a.is_empty());
+        let (report, _) = self.hand_report(&refs, hand, action)?;
+        Ok(format!(",\"review\":{report}"))
     }
 
     /// Where the trainer's hand stands after `line`: the options if the
@@ -710,6 +792,49 @@ mod tests {
             }
             assert!(r.contains("\"result\":") && r.contains("\"outcome\":"), "{r}");
         }
+    }
+
+    #[test]
+    fn review_grades_a_kept_hand() {
+        const SPOT: &str = "board=Kh8d5c3s2h\npot=10\nstack=100\noop=88,QJs\nip=AK\noop_bets=100\nip_bets=\noop_raises=\nip_raises=\nallin=no";
+        let mut api = Api::default();
+        // 6h4h, a straight, is not in OOP's range: without keep it cannot be reviewed.
+        api.handle(&format!("solve_start\n{SPOT}"));
+        api.handle("solve_step\niterations=300");
+        let r = api.handle("review\nline=\nhand=6h4h\naction=Check");
+        assert!(r.contains("\"ok\":false") && r.contains("not in the range"), "{r}");
+
+        let r = api.handle(&format!("solve_start\n{SPOT}\nkeep_oop=6h4h"));
+        assert!(r.contains("\"ok\":true"), "{r}");
+        api.handle("solve_step\niterations=300");
+        // Without an action: the hand's options only.
+        let r = api.handle("review\nline=\nhand=6h4h");
+        assert!(r.contains("\"player\":0") && r.contains("\"actions\":[\"Check\",\"Bet 10\"]") && !r.contains("\"grade\""), "{r}");
+        // Checking the nuts gives up value: AK calls a bet with top pair.
+        let r = api.handle("review\nline=\nhand=6h4h\naction=Check");
+        assert!(r.contains("\"chosen\":0"), "{r}");
+        assert!(field(&r, "loss").parse::<f64>().unwrap() > 0.0, "{r}");
+        let r = api.handle("review\nline=\nhand=6h4h\naction=Bet 10");
+        // Kept in at a token weight, it is graded on EV alone.
+        assert_eq!(field(&r, "weight"), "0.001", "{r}");
+        assert_eq!(field(&r, "grade"), "correct", "{r}");
+        // IP's hands are reviewed at IP's decisions.
+        let r = api.handle("review\nline=Check\nhand=AsKd\naction=Check");
+        assert!(r.contains("\"player\":1"), "{r}");
+        let r = api.handle("review\nline=Check,Check\nhand=AsKd");
+        assert!(r.contains("No one acts"), "{r}");
+    }
+
+    #[test]
+    fn subgames_keep_the_reviewed_hand() {
+        let mut api = Api::default();
+        api.handle("solve_start\nboard=Kh8d5c3s\npot=10\nstack=100\noop=88,QJs\nip=AK\nturn_oop_bets=100\nturn_ip_bets=\noop_bets=100\nip_bets=\noop_raises=\nip_raises=\nallin=no\nkeep_oop=6h4h");
+        api.handle("solve_step\niterations=100");
+        // OOP's 6h4h is in no one's preflop range, but it stays in for the river.
+        let r = api.handle("subgame\nline=Check,Check,2d\nkeep_oop=6h4h");
+        assert!(r.contains("6h4h:0.001") || r.contains("4h6h:0.001") || r.contains("6h4h,") || r.contains("4h6h,"), "{r}");
+        let r = api.handle("subgame\nline=Check,Check,2d\nkeep_oop=6h4h\nkeep_ip=4h");
+        assert!(r.contains("Bad keep_ip"), "{r}");
     }
 
     fn request(words: &[u32], floats: &[u8]) -> Vec<u8> {

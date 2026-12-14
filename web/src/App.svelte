@@ -4,6 +4,9 @@
   import RangeEditor from './lib/RangeEditor.svelte';
   import StrategyView from './lib/StrategyView.svelte';
   import TrainerView from './lib/TrainerView.svelte';
+  import HandEntry from './lib/HandEntry.svelte';
+  import HandReview from './lib/HandReview.svelte';
+  import type { Hand, Matchup, PlayedStreet } from './lib/review';
   import {
     type Actor,
     Engine,
@@ -72,7 +75,13 @@
   // The library: flops solved ahead of time. The engine holds either the
   // loaded flop ('flop') or a turn solved from it, named by the line to its
   // turn card; '' when it holds neither.
-  let mode = $state<'library' | 'custom'>('custom');
+  let mode = $state<'library' | 'custom' | 'review'>('custom');
+  // Hand review: the hand being reviewed, renumbered each time one starts.
+  let reviewing: { id: number; matchup: Matchup; hand: Hand; played: PlayedStreet[] } | null = $state(null);
+
+  function startReview(matchup: Matchup, hand: Hand, played: PlayedStreet[]) {
+    reviewing = { id: (reviewing?.id ?? 0) + 1, matchup, hand, played };
+  }
   let library: LibraryGroup[] = $state([]);
   let groupId = $state('');
   let loadedSpot: LibrarySpot | null = $state(null);
@@ -92,7 +101,7 @@
     }
   });
 
-  function setMode(next: 'library' | 'custom') {
+  function setMode(next: 'library' | 'custom' | 'review') {
     if (next === mode || status === 'solving' || turnSolving) return;
     mode = next;
     status = 'idle';
@@ -275,14 +284,17 @@
 
 <main>
   <section class="setup">
-    {#if library.length > 0}
-      <div class="mode">
+    <div class="mode">
+      {#if library.length > 0}
         <button class:active={mode === 'library'} onclick={() => setMode('library')}>Library</button>
-        <button class:active={mode === 'custom'} onclick={() => setMode('custom')}>Custom spot</button>
-      </div>
-    {/if}
+      {/if}
+      <button class:active={mode === 'custom'} onclick={() => setMode('custom')}>Custom spot</button>
+      <button class:active={mode === 'review'} onclick={() => setMode('review')}>Hand review</button>
+    </div>
 
-    {#if mode === 'library'}
+    {#if mode === 'review'}
+      <HandEntry {presets} onreview={startReview} />
+    {:else if mode === 'library'}
       <div class="panel">
         <h3>Spot</h3>
         <select bind:value={groupId}>
@@ -399,10 +411,41 @@
         <label>Stop at exploitability (% pot) <input type="number" min="0.01" step="0.1" bind:value={target} /></label>
         <label>Max iterations <input type="number" min="10" step="100" bind:value={maxIterations} /></label>
       </div>
+      {#if mode === 'review'}
+        <p class="muted small">
+          For each street of a review. A looser target, such as 0.5%, makes the flop much quicker.
+        </p>
+      {/if}
     </div>
   </section>
 
   <section class="results">
+    {#if mode === 'review'}
+      {#if reviewing}
+        {#key reviewing.id}
+          <HandReview
+            {engine}
+            matchup={reviewing.matchup}
+            heroCards={reviewing.hand.heroCards}
+            played={reviewing.played}
+            {target}
+            {maxIterations}
+          />
+        {/key}
+      {:else}
+        <div class="empty">
+          <h2>Enter a hand you played</h2>
+          <p class="muted">
+            Pick the seats and the preflop action, then your cards and each street as it went, in big blinds. The
+            solver then solves the hand street by street, with the sizes you used, and goes through each decision:
+            what it would do with your hand, and what your choice cost.
+          </p>
+          <p class="muted">
+            Heads-up pots only, from the flop on. Preflop ranges come from the presets for your seats.
+          </p>
+        </div>
+      {/if}
+    {:else}
     <div class="solve-bar">
       {#if mode === 'library'}
         {#if loadedSpot && progress}
@@ -502,6 +545,7 @@
       </div>
     {:else if status === 'solving'}
       <div class="empty"><p class="muted">Solving…</p></div>
+    {/if}
     {/if}
   </section>
 </main>

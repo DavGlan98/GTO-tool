@@ -100,6 +100,26 @@ export interface Graded {
   pot: number;
 }
 
+/** One exact hand at a decision, for hand review. */
+export interface HandReport {
+  player: 0 | 1;
+  actions: string[];
+  /** How often the solution takes each action with this hand. */
+  freqs: number[];
+  /** Each action's EV for this hand, counting the street's starting pot as no one's. */
+  evs: number[];
+  /** Share of this hand the solution brings here; near 0, the frequencies mean little. */
+  reached: number;
+  /** The hand's weight in its range when the street's solve starts: 0.001 for a hand kept in for review. */
+  weight: number;
+  pot: number;
+  /** With an action: its index, what it gives up against the best one, and its grade. */
+  chosen?: number;
+  loss?: number;
+  loss_pct?: number;
+  grade?: Grade;
+}
+
 const seed = () => Math.floor(Math.random() * 2 ** 32);
 
 type Reply = { ok: true; [key: string]: any } | { ok: false; error: string };
@@ -171,6 +191,15 @@ export class Engine {
     });
   }
 
+  /**
+   * How `hand` (e.g. "AhKd") does at the decision after `line`, and with
+   * `action`, how that choice compares. The solve must keep the hand in its
+   * player's range (keep_oop or keep_ip).
+   */
+  async review(line: string[], hand: string, action?: string): Promise<HandReport> {
+    return (await this.request('review', { line: line.join(','), hand, action: action ?? '' })).review;
+  }
+
   /** The library's spots, or none if this build has no library. */
   async libraryIndex(): Promise<LibraryGroup[]> {
     try {
@@ -190,8 +219,8 @@ export class Engine {
   }
 
   /** The spot after `line`, which ends with a dealt card, as solve_start parameters. */
-  async subgame(line: string[]): Promise<string> {
-    return (await this.request('subgame', { line: line.join(',') })).params;
+  async subgame(line: string[], extra: Record<string, string> = {}): Promise<string> {
+    return (await this.request('subgame', { line: line.join(','), ...extra })).params;
   }
 
   /**
