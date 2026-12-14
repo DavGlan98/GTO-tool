@@ -165,13 +165,13 @@ impl Api {
         }
         // Each instance has its own memory, so the limit is per instance. A
         // split solve's first instance ends up holding every strategy sum
-        // (half the learned data) once the others send theirs; each other
+        // (about half the learned data) once the others send theirs; each other
         // instance holds the data for its own cards.
         let memory = game.memory_needed();
         let held = match &role {
             _ if get("role", "") == "library" => 0,
             Role::Full => memory,
-            Role::Turn => memory / 2,
+            Role::Turn => game.sums_memory_needed(),
             Role::Rivers(ks) => memory / deal_cards.max(1) * ks.len(),
         };
         if held > self.memory_limit {

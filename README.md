@@ -53,7 +53,7 @@ sometimes blocked (os error 4551). Running `cargo test` without
 `library/spots.txt` lists spots to solve ahead of time: groups of shared
 settings (ranges, pot, bet sizes) and their flops. `gto batch` solves each
 natively, on every core, and saves only what the flop needs (about 40 KB a
-spot, against 1.7 GB for the whole solve) in `web/public/library`:
+spot, against about 1 GB for the whole solve) in `web/public/library`:
 
     cargo run --release -- batch                  # solve what is missing or changed
     cargo run --release -- batch --dry-run yes    # each spot's size, solving nothing
@@ -108,20 +108,23 @@ preflop itself.
     workers (`web/src/lib/river.worker.ts`) that trade reach and values with
     the main solver worker every pass
 
-Flop spots are large: every turn and river is solved. With narrow ranges
-and one size per street a flop solves in the browser in about 20 seconds;
-with full preflop ranges it needs well over a gigabyte and takes minutes
-per hundred iterations. The browser allows about 1 GB per solver instance
-(2 GB in all when the spot is split across helpers).
+Flop spots are large: every turn and river is solved. The solver keeps
+what it learns in 16 bits, which halves the memory for about a fifth more
+time (`NodeData` in `src/holdem/postflop.rs` explains how). With narrow
+ranges and one size per street a flop solves in the browser in about 20
+seconds; with full preflop ranges (BTN open vs BB call) it needs about 1 GB
+and takes minutes per hundred iterations. The browser allows about 1 GB per
+solver instance (2 GB in all when the spot is split across helpers).
 
 ## Roadmap
 
 1. Kuhn poker (done)
 2. Leduc hold'em (done)
 3. River solver for no-limit hold'em (done)
-4. Turn and flop solving, with performance work (done; next speed-ups:
-   suit isomorphism and bigger-range flops)
+4. Turn and flop solving, with performance work (done, with 16-bit storage.
+   Suit isomorphism would save little: nothing on rainbow unpaired flops,
+   about 1.3x on average, and only with ranges that name no single combos)
 5. Batch-solve a library of common spots (done: 20 flops in each of five
    matchups, three single-raised pots and two 3-bet pots; next: more flops,
-   and the wider matchups once suit isomorphism makes them cheaper)
+   and BB vs SB, which now fits in about 700 MB)
 6. Trainer front end (web app with flop, turn and river solver, strategy browser and trainer)

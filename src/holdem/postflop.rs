@@ -374,14 +374,24 @@ impl PostflopGame {
         }
     }
 
-    /// Bytes the solver needs for its learned data: two f32 numbers per
-    /// action per hand at every decision.
+    /// Bytes the solver needs for its learned data: two 16-bit numbers per
+    /// action per hand, and a byte per hand, at every decision.
     pub fn memory_needed(&self) -> usize {
+        self.learned_bytes(4)
+    }
+
+    /// Bytes for the strategy sums alone: one 16-bit number per action per
+    /// hand, and a byte per hand.
+    pub fn sums_memory_needed(&self) -> usize {
+        self.learned_bytes(2)
+    }
+
+    fn learned_bytes(&self, per_action: usize) -> usize {
         self.tree
             .nodes
             .iter()
             .map(|node| match node {
-                Node::Decision { player, actions, .. } => 2 * 4 * actions.len() * self.hands[*player].len(),
+                Node::Decision { player, actions, .. } => (per_action * actions.len() + 1) * self.hands[*player].len(),
                 _ => 0,
             })
             .sum()
@@ -389,11 +399,124 @@ impl PostflopGame {
 }
 
 /// Learned data at one decision node, laid out `[action * n_hands + hand]`.
-/// Stored as f32 to halve memory: turn trees hold one river tree per card.
+/// A flop tree holds a tree per turn and river card, so the numbers are kept
+/// in 16 bits, half the f32 they are worked in. A visit unpacks them to f32,
+/// updates them and packs them again.
+///
+/// Regrets are i16, scaled so the node's largest fills the range. Strategy
+/// sums are u16 with a power-of-two scale per hand (one byte, its exponent):
+/// they are weighted by how often each hand gets here, which can differ a
+/// thousandfold between hands, and with one scale for the node the rare
+/// hands' average strategies are too coarse to converge.
 #[derive(Clone, Default)]
 struct NodeData {
-    regret: Vec<f32>,
-    strategy_sum: Vec<f32>,
+    regret: Vec<i16>,
+    /// The regret one step of `regret` stands for.
+    regret_scale: f32,
+    strategy_sum: Vec<u16>,
+    /// Per hand, the f32 exponent bits of twice its largest sum (0 when it
+    /// has none): see `sum_step` for what one step of `strategy_sum` is.
+    sum_exponent: Vec<u8>,
+}
+
+impl NodeData {
+    fn zeros(n_actions: usize, n_hands: usize) -> NodeData {
+        let size = n_actions * n_hands;
+        NodeData { regret: vec![0; size], regret_scale: 0.0, strategy_sum: vec![0; size], sum_exponent: vec![0; n_hands] }
+    }
+
+    fn regrets(&self) -> Vec<f32> {
+        self.regret.iter().map(|&r| r as f32 * self.regret_scale).collect()
+    }
+
+    fn sums(&self) -> Vec<f32> {
+        let step: Vec<f32> = self.sum_exponent.iter().map(|&e| sum_step(e)).collect();
+        let n_hands = step.len().max(1);
+        let mut sums: Vec<f32> = self.strategy_sum.iter().map(|&s| s as f32).collect();
+        for row in sums.chunks_exact_mut(n_hands) {
+            for (x, &s) in row.iter_mut().zip(&step) {
+                *x *= s;
+            }
+        }
+        sums
+    }
+
+    fn set_regrets(&mut self, values: &[f32]) {
+        let (scale, inverse) = packing_scale(values.iter().fold(0.0f32, |m, x| m.max(x.abs())), i16::MAX);
+        self.regret_scale = scale;
+        for (r, &x) in self.regret.iter_mut().zip(values) {
+            // To the nearest step: `as` rounds toward zero.
+            let y = x * inverse;
+            *r = (y + 0.5f32.copysign(y)) as i16;
+        }
+    }
+
+    /// `values` (`[action * n_hands + hand]`) must not be negative.
+    fn set_sums(&mut self, values: &[f32], n_hands: usize) {
+        let mut largest = vec![0.0f32; n_hands];
+        for row in values.chunks_exact(n_hands) {
+            for (m, &x) in largest.iter_mut().zip(row) {
+                *m = m.max(x);
+            }
+        }
+        // The exponent of 2 * largest, so largest / 2^(exponent - 127) < 1.
+        self.sum_exponent = largest.iter().map(|&m| ((m.to_bits() >> 23) as u8).saturating_add(1)).collect();
+        let inverse: Vec<f32> = self.sum_exponent.iter().map(|&e| sum_inverse_step(e)).collect();
+        if self.strategy_sum.len() != values.len() {
+            self.strategy_sum = vec![0; values.len()];
+        }
+        let seed = next_seed();
+        for (a, (row, packed)) in values.chunks_exact(n_hands).zip(self.strategy_sum.chunks_exact_mut(n_hands)).enumerate() {
+            for (i, ((s, &x), &inv)) in packed.iter_mut().zip(row).zip(&inverse).enumerate() {
+                *s = (x * inv + dither(seed, a * n_hands + i)) as u16;
+            }
+        }
+    }
+}
+
+/// What one step of a packed strategy sum stands for, 2^(exponent - 127 - 16),
+/// or 0 when that is too small to bother with (sums below about 1e-33).
+fn sum_step(exponent: u8) -> f32 {
+    if exponent > 16 { f32::from_bits(((exponent - 16) as u32) << 23) } else { 0.0 }
+}
+
+/// The inverse of `sum_step`.
+fn sum_inverse_step(exponent: u8) -> f32 {
+    if exponent > 16 { f32::from_bits((254 + 16 - exponent as u32) << 23) } else { 0.0 }
+}
+
+// Strategy sums are rounded stochastically: up with probability equal to the
+// fraction left over, down otherwise. Each iteration adds only a sliver to a
+// sum built up over many, and rounding to the nearest step would bias those
+// slivers every time; random rounding is right on average, so they add up.
+// Regrets round to the nearest step: their updates are as large as they are.
+
+/// A different seed for each packing, per thread.
+fn next_seed() -> u32 {
+    thread_local!(static SEED: std::cell::Cell<u32> = const { std::cell::Cell::new(0x2545_F491) });
+    SEED.with(|s| {
+        let seed = s.get().wrapping_add(0x6D2B_79F5);
+        s.set(seed);
+        seed
+    })
+}
+
+/// A number in [0, 1) that looks random, from a hash of `seed` and `i`: no
+/// state carried from one number to the next, so the loops still vectorize.
+fn dither(seed: u32, i: usize) -> f32 {
+    let h = ((i as u32).wrapping_mul(0x9E37_79B1) ^ seed).wrapping_mul(0x85EB_CA77);
+    (h >> 8) as f32 * (1.0 / 16_777_216.0)
+}
+
+/// The value of one step when `max` must fit in `steps` steps, and its
+/// inverse; both zero when `max` is zero (or not finite).
+fn packing_scale<T: Into<f32>>(max: f32, steps: T) -> (f32, f32) {
+    if max > 0.0 && max.is_finite() {
+        let scale = max / steps.into();
+        (scale, 1.0 / scale)
+    } else {
+        (0.0, 0.0)
+    }
 }
 
 pub struct PostflopSolver {
@@ -411,13 +534,14 @@ pub struct PostflopSolver {
 /// Turns per-hand regrets into a strategy: each action in proportion to its
 /// positive regret, or uniform if none is positive. Loops run along hands,
 /// which sit next to each other in memory.
-fn regret_matching(regret: &[f32], n_actions: usize, n_hands: usize) -> Vec<f32> {
-    normalize(regret, n_actions, n_hands, |r| r.max(0.0))
+fn regret_matching(regret: &[i16], n_actions: usize, n_hands: usize) -> Vec<f32> {
+    // The node's regret scale cancels out.
+    normalize(regret, n_actions, n_hands, |r| r.max(0) as f32)
 }
 
 /// Each hand's `weight(x)` over the actions, scaled to sum to 1, or uniform
 /// where they sum to 0.
-fn normalize<F: Real>(data: &[f32], n_actions: usize, n_hands: usize, weight: impl Fn(f32) -> F) -> Vec<F> {
+fn normalize<T: Copy, F: Real>(data: &[T], n_actions: usize, n_hands: usize, weight: impl Fn(T) -> F) -> Vec<F> {
     let mut strategy: Vec<F> = data.iter().map(|&x| weight(x)).collect();
     let mut total = vec![F::ZERO; n_hands];
     for row in strategy.chunks_exact(n_hands) {
@@ -521,7 +645,8 @@ fn cfr(
         }
     }
 
-    let NodeData { regret, strategy_sum } = &mut data[node - base];
+    let node_data = &mut data[node - base];
+    let (mut regret, mut strategy_sum) = (node_data.regrets(), node_data.sums());
     for a in 0..n_actions {
         let range = a * n_hands..(a + 1) * n_hands;
         let rows = regret[range.clone()].iter_mut().zip(&mut strategy_sum[range.clone()]);
@@ -533,6 +658,8 @@ fn cfr(
             *s = *s * d.strategy + o * p;
         }
     }
+    node_data.set_regrets(&regret);
+    node_data.set_sums(&strategy_sum, n_hands);
     values
 }
 
@@ -647,8 +774,7 @@ impl PostflopSolver {
             .enumerate()
             .map(|(i, node)| match node {
                 Node::Decision { player, actions, .. } if owned(i) => {
-                    let size = actions.len() * game.hands[*player].len();
-                    NodeData { regret: vec![0.0; size], strategy_sum: vec![0.0; size] }
+                    NodeData::zeros(actions.len(), game.hands[*player].len())
                 }
                 _ => NodeData::default(),
             })
@@ -937,7 +1063,7 @@ impl PostflopSolver {
     /// The average-strategy sums a river instance has learned, to hand to
     /// the turn instance when solving ends.
     pub fn export_sums(&self) -> Vec<f32> {
-        self.owned_nodes().flat_map(|i| self.data[i].strategy_sum.iter().copied()).collect()
+        self.owned_nodes().flat_map(|i| self.data[i].sums()).collect()
     }
 
     /// Takes in a river instance's `export_sums`, so this instance holds
@@ -951,7 +1077,7 @@ impl PostflopSolver {
             }
             let size = actions.len() * self.game.hands[*player].len();
             let block = sums.get(at..at + size).ok_or("Too few strategy sums")?;
-            self.data[i].strategy_sum = block.to_vec();
+            self.data[i].set_sums(block, self.game.hands[*player].len());
             at += size;
         }
         if at != sums.len() {
@@ -969,7 +1095,7 @@ impl PostflopSolver {
 
     /// Strategy sums of the decisions before the first deal, in node order.
     pub fn first_street_sums(&self) -> Vec<f32> {
-        self.first_street().flat_map(|i| self.data[i].strategy_sum.iter().copied()).collect()
+        self.first_street().flat_map(|i| self.data[i].sums()).collect()
     }
 
     /// Each player's values then best-response values per hand at each first
@@ -992,8 +1118,8 @@ impl PostflopSolver {
         let nodes: Vec<usize> = self.first_street().collect();
         let mut at = 0;
         for i in nodes {
-            let size = self.data[i].strategy_sum.len();
-            self.data[i].strategy_sum = sums.get(at..at + size).ok_or("Too few strategy sums")?.to_vec();
+            let (size, n_hands) = (self.data[i].strategy_sum.len(), self.data[i].sum_exponent.len());
+            self.data[i].set_sums(sums.get(at..at + size).ok_or("Too few strategy sums")?, n_hands);
             at += size;
         }
         if at != sums.len() {
@@ -1064,15 +1190,15 @@ impl PostflopSolver {
             panic!("node {node} is not a decision");
         };
         let (n_actions, n_hands) = (actions.len(), self.game.hands[*player].len());
-        normalize(self.sums(node, n_actions * n_hands).as_ref(), n_actions, n_hands, |x| x as f64)
+        normalize(&self.sums(node, n_actions * n_hands), n_actions, n_hands, |x| x as f64)
     }
 
     /// A node's average-strategy sums, or zeros (a uniform strategy) where
     /// this instance has none, such as the rivers of a split solve that has
     /// not gathered them yet.
-    fn sums(&self, node: usize, size: usize) -> std::borrow::Cow<'_, [f32]> {
-        let sums = &self.data[node].strategy_sum;
-        if sums.len() == size { std::borrow::Cow::Borrowed(sums) } else { std::borrow::Cow::Owned(vec![0.0; size]) }
+    fn sums(&self, node: usize, size: usize) -> Vec<f32> {
+        let data = &self.data[node];
+        if data.strategy_sum.len() == size { data.sums() } else { vec![0.0; size] }
     }
 
     /// The same in f32, for the walks over the tree.
@@ -1081,7 +1207,7 @@ impl PostflopSolver {
             panic!("node {node} is not a decision");
         };
         let (n_actions, n_hands) = (actions.len(), self.game.hands[*player].len());
-        normalize(self.sums(node, n_actions * n_hands).as_ref(), n_actions, n_hands, |x| x)
+        normalize(&self.sums(node, n_actions * n_hands), n_actions, n_hands, |x| x)
     }
 
     /// Values of `player`'s hands when the opponent plays the average
