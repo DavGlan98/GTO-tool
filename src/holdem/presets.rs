@@ -11,6 +11,8 @@ pub struct Preset {
     pub name: String,
     /// The published share of all 1326 hands, when the source gives one.
     pub percent: Option<f64>,
+    /// The published number of hand combos, when the source gives one.
+    pub combos: Option<f64>,
     pub quality: String,
     pub source: String,
     pub notes: String,
@@ -55,6 +57,7 @@ fn parse_file(text: &str) -> Vec<Preset> {
         match key.trim() {
             "name" => preset.name = value,
             "percent" => preset.percent = value.parse().ok(),
+            "combos" => preset.combos = value.parse().ok(),
             "quality" => preset.quality = value,
             "source" => preset.source = value,
             "notes" => preset.notes = value,
@@ -73,6 +76,7 @@ pub fn combos(range: &Range) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::holdem::range::class_name;
 
     #[test]
     fn every_preset_parses() {
@@ -92,6 +96,50 @@ mod tests {
             if let Some(expected) = p.percent {
                 let actual = combos(&Range::parse(&p.range).unwrap()) / 1326.0 * 100.0;
                 assert!((actual - expected).abs() < 0.15, "@{}: {actual:.2}% vs published {expected}%", p.id);
+            }
+        }
+    }
+
+    /// The same for sources that count combos: these must match exactly.
+    #[test]
+    fn sizes_match_published_combo_counts() {
+        let wrong: Vec<String> = all()
+            .iter()
+            .filter_map(|p| {
+                let expected = p.combos?;
+                let actual = combos(&Range::parse(&p.range).unwrap());
+                ((actual - expected).abs() > 1e-9).then(|| format!("@{}: {actual} combos vs published {expected}", p.id))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The opener's range in a 3-bet pot can only hold hands it opens.
+    #[test]
+    fn calls_of_a_3bet_lie_within_the_open() {
+        for p in all() {
+            let Some(opener) = p.id.strip_suffix("-3bet").and_then(|id| id.split("-call-vs-").next()) else { continue };
+            let open = resolve(&format!("@{opener}-rfi")).unwrap();
+            let call = Range::parse(&p.range).unwrap();
+            let outside: Vec<String> =
+                call.weights.keys().filter(|h| !open.weights.contains_key(*h)).map(|&h| class_name(h)).collect();
+            assert!(outside.is_empty(), "@{} calls with hands @{opener}-rfi does not open: {outside:?}", p.id);
+        }
+    }
+
+    /// A hand cannot be both flat-called and 3-bet more than all the time.
+    #[test]
+    fn calls_and_3bets_vs_an_open_do_not_overlap() {
+        for p in all() {
+            let Some((who, opener)) = p.id.split_once("-call-vs-") else { continue };
+            if opener.ends_with("-3bet") {
+                continue;
+            }
+            let Some(three) = find(&format!("{who}-3bet-vs-{opener}")) else { continue };
+            let (call, raise) = (Range::parse(&p.range).unwrap(), Range::parse(&three.range).unwrap());
+            for (hand, w) in &call.weights {
+                let total = w + raise.weights.get(hand).unwrap_or(&0.0);
+                assert!(total <= 1.0 + 1e-9, "@{} and @{} together play {} {total} times", p.id, three.id, class_name(*hand));
             }
         }
     }

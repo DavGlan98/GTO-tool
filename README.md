@@ -72,8 +72,14 @@ source and quality (solver, simplified, or derived). List them with
     cargo run --release -- river --board Qs8d4c2h7s --pot 5.5 --stack 97.5 \
         --oop @bb-call-vs-btn --ip @btn-rfi
 
-They assume low rake; at micro stakes solver ranges are tighter. They are a
-stopgap until the tool solves preflop itself.
+They cover every opening position, the flat-call and 3-bet ranges against
+each open (`@bb-call-vs-co`, `@btn-3bet-vs-co`, ...), and the opener's calls
+of a 3-bet (`@co-call-vs-btn-3bet`, ...), so single-raised and 3-bet pots
+between any two seats can be set up. Openings are solver output; most
+responses are PokerStrategy's hand-made Big Stack Strategy ranges, tighter
+than a solver's, and the file says which is which. Tests check each against
+the combo counts its source prints. They are a stopgap until the tool solves
+preflop itself.
 
 ## Layout
 

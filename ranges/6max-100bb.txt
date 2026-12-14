@@ -64,3 +64,334 @@ quality: derived
 source: https://www.pokerskill.com/charts/opening-ranges/ and https://gtopreflop.com/posts/big-blind-defense
 notes: The defend range above, minus the hands a raked solver 3-bets vs BTN (gtopreflop): AA-JJ, AKs, AKo, AQs always; TT 67%, T9s 96%, JTs 93%, A5o 87%, A5s 69%, K2s 43%, K3s 31%. The solver's full 3-bet range is about twice this size, so a few more strong hands would leave the flatting range in real solver play.
 range: 22+, A2s+, K2s+, Q2s+, J4s+, T6s+, 95s+, 85s+, 74s+, 64s+, 53s+, A2o+, K5o+, Q8o+, J8o+, T8o+, 97o+, 87o, JJ+:0, AKs:0, AKo:0, AQs:0, TT:0.33, T9s:0.04, JTs:0.07, A5o:0.13, A5s:0.31, K2s:0.57, K3s:0.69
+
+[bb-3bet-vs-btn]
+name: BB 3-bets vs BTN open (the BB's range in a BTN vs BB 3-bet pot)
+quality: derived
+source: https://gtopreflop.com/posts/big-blind-defense
+notes: The hands @bb-call-vs-btn removes, at the solver's 3-bet frequencies (8-max, 100bb, 5% rake capped at 4bb, 12bb 3-bet). The solver's full 3-bet range is about twice this size; the article names only these hands, so this range is value-heavy.
+range: JJ+, AKs, AKo, AQs, TT:0.67, T9s:0.96, JTs:0.93, A5o:0.87, A5s:0.69, K2s:0.43, K3s:0.31
+
+[btn-call-vs-co]
+name: BTN flat-calls vs CO open
+percent: 14.0
+quality: simplified
+source: https://www.pokerskill.com/charts/3bet-ranges/
+range: 22-TT, A9s-A6s, AQs, AJs, ATs, KTs, K9s, QJs, QTs, Q9s, JTs, J9s, T9s, T8s, 98s, 87s, AQo, AJo, KQo, KJo, QJo
+
+[btn-3bet-vs-co]
+name: BTN 3-bets vs CO open
+percent: 5.7
+quality: simplified
+source: https://www.pokerskill.com/charts/3bet-ranges/
+notes: About 3 times the open in position (pokerskill suggests ~8.5bb over a 2.5bb open).
+range: JJ+, AKs, AKo, A5s-A2s, KQs, KJs, 76s, 65s, 54s
+
+# ---------------------------------------------------------------------------
+# The rest come from PokerStrategy's "Big Stack Strategy" 6-max ranges: one
+# lesson per position, each with cold-call, 3-bet, call-a-3-bet and 4-bet
+# lists. https://www.pokerstrategy.com/strategy/bss/no-limit-6-max-preflop-ranges/
+#
+# They are not solver output: PokerStrategy built them from 1.5 million hands
+# of NL200 and the experience of winning players, then tuned them against a
+# "standard opponent". They assume 3bb opens from UTG, HJ (their "MP") and SB,
+# 2.5bb from CO, and are tighter than a solver's defense: the BB defends 8%
+# vs UTG and 25% vs CO, where a raked solver defends about 18% and 31%
+# (gtopreflop). Tight is no bad thing at 2NL, but treat them as a sound human
+# strategy rather than GTO. `combos` is the count the lesson prints, which a
+# test checks each range against.
+#
+# 3-bet ranges join the lesson's "3-bet/fold" and "3-bet/5-bet" lists. Some
+# call ranges hold single combos of AA or KK (e.g. AsAc): the lessons flat a
+# few of them to keep the calling range from being capped.
+# ---------------------------------------------------------------------------
+
+[hj-call-vs-utg]
+name: HJ flat-calls vs UTG open
+combos: 58
+quality: simplified
+source: https://www.pokerstrategy.com/strategy/bss/2254/
+range: AsAc, KdKh, KdKs, KdKc, QQ-88, AQs+, KQs, AKo
+
+[hj-3bet-vs-utg]
+name: HJ 3-bets vs UTG open
+combos: 36
+quality: simplified
+source: https://www.pokerstrategy.com/strategy/bss/2254/
+range: AJs, T9s, 98s, 87s, AQo, AdAh, AdAs, AhAs, AdAc, AhAc, KhKs, KhKc, KsKc
+
+[co-call-vs-utg]
+name: CO flat-calls vs UTG open
+combos: 86
+quality: simplified
+source: https://www.pokerstrategy.com/strategy/bss/2255/
+range: AsAc, KdKh, KdKs, KdKc, QQ-66, AQs+, KQs, QJs, JTs, T9s, 98s, AKo
+
+[co-3bet-vs-utg]
+name: CO 3-bets vs UTG open
+combos: 24
+quality: simplified
+source: https://www.pokerstrategy.com/strategy/bss/2255/
+range: AQo, AJs, AdAh, AdAs, AhAs, AdAc, AhAc, KhKs, KhKc, KsKc
+
+[co-call-vs-hj]
+name: CO flat-calls vs HJ open
+combos: 100
+quality: simplified
+source: https://www.pokerstrategy.com/strategy/bss/2255/
+range: AsAc, KdKh, KdKs, KdKc, JJ-66, ATs+, KTs+, QTs+, JTs, T9s, 98s, AQo
+
+[co-3bet-vs-hj]
+name: CO 3-bets vs HJ open
+combos: 74
+quality: simplified
+source: https://www.pokerstrategy.com/strategy/bss/2255/
+range: 87s, 76s, 65s, AJo, KJo+, AdAh, AdAs, AhAs, AdAc, AhAc, KhKs, KhKc, KsKc, QQ, AKo
+
+[btn-call-vs-utg]
+name: BTN flat-calls vs UTG open
+combos: 83
+quality: simplified
+source: https://www.pokerstrategy.com/strategy/bss/2256/
+range: JJ-55, AsAc, KdKh, KdKs, KdKc, QdQh, QdQs, QdQc, AJs+, KQs, JTs, T9s, 98s, AdKh, AdKs, AdKc, AhKs, AhKc, AsKc
+
+[btn-3bet-vs-utg]
+name: BTN 3-bets vs UTG open
+combos: 53
+quality: simplified
+source: https://www.pokerstrategy.com/strategy/bss/2256/
+range: 87s, 76s, 65s, AQo, KQo, AdAh, AdAs, AhAs, AdAc, AhAc, KhKs, KhKc, KsKc, QhQs, QhQc, QsQc, AhKd, AsKd, AsKh, AcKd, AcKh, AcKs
+
+[btn-call-vs-hj]
+name: BTN flat-calls vs HJ open
+combos: 102
+quality: simplified
+source: https://www.pokerstrategy.com/strategy/bss/2256/
+range: JJ-55, AsAc, KdKh, KdKs, KdKc, AJs+, KQ, QJs, JTs, T9s, 98s, AQo
+
+[btn-3bet-vs-hj]
+name: BTN 3-bets vs HJ open
+combos: 78
+quality: simplified
+source: https://www.pokerstrategy.com/strategy/bss/2256/
+range: ATs, KJs, J9s, T8s, 97s, 87s, 76s, AJo, KJo, AdAh, AdAs, AhAs, AdAc, AhAc, KhKs, KhKc, KsKc, QQ, AKo
+
+[sb-call-vs-utg]
+name: SB flat-calls vs UTG open
+combos: 50
+quality: simplified
+source: https://www.pokerstrategy.com/strategy/bss/2257/
+range: QQ-88, AQs+, AKo
+
+[sb-3bet-vs-utg]
+name: SB 3-bets vs UTG open
+combos: 28
+quality: simplified
+source: https://www.pokerstrategy.com/strategy/bss/2257/
+range: AQo, KQs, KK+
+
+[sb-call-vs-hj]
+name: SB flat-calls vs HJ open
+combos: 68
+quality: simplified
+source: https://www.pokerstrategy.com/strategy/bss/2257/
+range: QQ-77, AQs+, KQs, JTs, T9s, AKo
+
+[sb-3bet-vs-hj]
+name: SB 3-bets vs HJ open
+combos: 36
+quality: simplified
+source: https://www.pokerstrategy.com/strategy/bss/2257/
+range: AQo, KQo, KK+
+
+[sb-call-vs-co]
+name: SB flat-calls vs CO open
+combos: 84
+quality: simplified
+source: https://www.pokerstrategy.com/strategy/bss/2257/
+range: 99-66, AsAc, KdKh, KdKs, KdKc, AQs-AJs, KJs+, QJs, JTs, T9s, 98s, AJo, KQo
+
+[sb-3bet-vs-co]
+name: SB 3-bets vs CO open
+combos: 118
+quality: simplified
+source: https://www.pokerstrategy.com/strategy/bss/2257/
+range: ATs, A5s-A2s, KTs, QTs, J9s, T8s, 97s, 86s+, 76s, KJo, QQ-TT, AdAh, AdAs, AhAs, AdAc, AhAc, KhKs, KhKc, KsKc, AKs, AQo+
+
+[sb-call-vs-btn]
+name: SB flat-calls vs BTN open
+combos: 140
+quality: simplified
+source: https://www.pokerstrategy.com/strategy/bss/2257/
+range: 99-66, AsAc, KdKh, KdKs, KdKc, AQs-ATs, KTs+, QTs+, JTs, T9s, 98s, 87s, 76s, AJo-ATo, KJo+, QJo
+
+[sb-3bet-vs-btn]
+name: SB 3-bets vs BTN open
+combos: 130
+quality: simplified
+source: https://www.pokerstrategy.com/strategy/bss/2257/
+range: A9s, A5s-A2s, K9s, Q9s, J9s, T8s, 97s, 86s, 75s, 65s, KTo, QTo, QQ-TT, AdAh, AdAs, AhAs, AdAc, AhAc, KhKs, KhKc, KsKc, AKs, AQo+
+
+[bb-call-vs-utg]
+name: BB flat-calls vs UTG open
+combos: 80
+quality: simplified
+source: https://www.pokerstrategy.com/strategy/bss/2258/
+range: QQ-77, AQs+, KQs, JTs, T9s, AQo+
+
+[bb-3bet-vs-utg]
+name: BB 3-bets vs UTG open
+combos: 28
+quality: simplified
+source: https://www.pokerstrategy.com/strategy/bss/2258/
+range: AJs, KQo, KK+
+
+[bb-call-vs-hj]
+name: BB flat-calls vs HJ open
+combos: 102
+quality: simplified
+source: https://www.pokerstrategy.com/strategy/bss/2258/
+range: QQ-66, AJs+, KQs, JTs, T9s, AQo+, KQo
+
+[bb-3bet-vs-hj]
+name: BB 3-bets vs HJ open
+combos: 28
+quality: simplified
+source: https://www.pokerstrategy.com/strategy/bss/2258/
+range: KJs, AJo, KK+
+
+[bb-call-vs-co]
+name: BB flat-calls vs CO open
+combos: 210
+quality: simplified
+source: https://www.pokerstrategy.com/strategy/bss/2258/
+range: AsAc, KdKh, KdKs, KdKc, 99-55, AQs-A2s, K8s+, Q9s+, J9s+, T8s+, 97s+, 87s, AJo-ATo, KTo+, QJo
+
+[bb-3bet-vs-co]
+name: BB 3-bets vs CO open
+combos: 122
+quality: simplified
+source: https://www.pokerstrategy.com/strategy/bss/2258/
+range: K7s-K6s, Q8s, J8s, T7s, 86s, 76s, 65s, A9o, QTo, JTo, AQo, QQ-TT, AdAh, AdAs, AhAs, AdAc, AhAc, KhKs, KhKc, KsKc, AK
+
+[bb-call-vs-sb]
+name: BB flat-calls vs SB open
+combos: 456
+quality: simplified
+source: https://www.pokerstrategy.com/strategy/bss/2258/
+range: AsAc, KdKh, KdKs, KdKc, 99-22, AQs-A2s, K7s+, Q7s+, J7s+, T7s+, 97s+, 86s+, 75s+, 64s+, 54s, AQo-A7o, K8o+, Q8o+, J8o+, T8o+, 98o
+
+[bb-3bet-vs-sb]
+name: BB 3-bets vs SB open
+combos: 190
+quality: simplified
+source: https://www.pokerstrategy.com/strategy/bss/2258/
+range: K6s-K2s, Q6s-Q2s, A6o-A2o, K7o-K6o, Q7o-Q6o, AdAh, AdAs, AhAs, AdAc, AhAc, KhKs, KhKc, KsKc, AK, QQ-TT
+
+# Calling a 3-bet: the opener's range in a 3-bet pot.
+
+[utg-call-vs-hj-3bet]
+name: UTG calls a HJ 3-bet
+combos: 34
+quality: simplified
+source: https://www.pokerstrategy.com/strategy/bss/2253/
+range: AsAc, KdKh, KdKs, KdKc, AhKd, AsKd, AsKh, AcKd, AcKh, AcKs, QQ-JJ, AQs+, KQs
+
+[utg-call-vs-co-3bet]
+name: UTG calls a CO 3-bet
+combos: 40
+quality: simplified
+source: https://www.pokerstrategy.com/strategy/bss/2253/
+range: AsAc, KdKh, KdKs, KdKc, AdKh, AdKs, AdKc, AhKs, AhKc, AsKc, QQ-TT, AQs+, KQs
+
+[utg-call-vs-btn-3bet]
+name: UTG calls a BTN 3-bet
+combos: 40
+quality: simplified
+source: https://www.pokerstrategy.com/strategy/bss/2253/
+range: QQ-TT, AsAc, KdKh, KdKs, KdKc, AQs+, KQs, AdKh, AdKs, AdKc, AhKs, AhKc, AsKc
+
+[utg-call-vs-sb-3bet]
+name: UTG calls a SB 3-bet
+combos: 36
+quality: simplified
+source: https://www.pokerstrategy.com/strategy/bss/2253/
+range: AsAc, KdKh, KdKs, KdKc, QQ-JJ, AQs+, AKo
+
+[utg-call-vs-bb-3bet]
+name: UTG calls a BB 3-bet
+combos: 62
+quality: simplified
+source: https://www.pokerstrategy.com/strategy/bss/2253/
+range: TT+, AQs+, KQs, QJs, JTs, AKo
+
+[hj-call-vs-co-3bet]
+name: HJ calls a CO 3-bet
+combos: 30
+quality: simplified
+source: https://www.pokerstrategy.com/strategy/bss/2254/
+range: AsAc, KdKh, KdKs, KdKc, QQ-TT, AQs, KQs
+
+[hj-call-vs-btn-3bet]
+name: HJ calls a BTN 3-bet
+combos: 30
+quality: simplified
+source: https://www.pokerstrategy.com/strategy/bss/2254/
+range: AsAc, KdKh, KdKs, KdKc, QQ-TT, AQs, KQs
+
+[hj-call-vs-sb-3bet]
+name: HJ calls a SB 3-bet
+combos: 40
+quality: simplified
+source: https://www.pokerstrategy.com/strategy/bss/2254/
+range: AsAc, KdKh, KdKs, KdKc, AhKd, AsKd, AsKh, AcKd, AcKh, AcKs, QQ-TT, AQs+, KQs
+
+[hj-call-vs-bb-3bet]
+name: HJ calls a BB 3-bet
+combos: 54
+quality: simplified
+source: https://www.pokerstrategy.com/strategy/bss/2254/
+range: TT+, AQs+, JTs, AKo
+
+[co-call-vs-btn-3bet]
+name: CO calls a BTN 3-bet
+combos: 50
+quality: simplified
+source: https://www.pokerstrategy.com/strategy/bss/2255/
+range: AsAc, KdKh, KdKs, KdKc, QQ, AJs+, KJs+, QJs, JTs, AQo
+
+[co-call-vs-sb-3bet]
+name: CO calls a SB 3-bet
+combos: 106
+quality: simplified
+source: https://www.pokerstrategy.com/strategy/bss/2255/
+range: AsAc, KdKh, KdKs, KdKc, TT-88, ATs+, KTs+, QTs+, JTs, T9s, 98s, AQo-AJo, KQo
+
+[co-call-vs-bb-3bet]
+name: CO calls a BB 3-bet
+combos: 122
+quality: simplified
+source: https://www.pokerstrategy.com/strategy/bss/2255/
+range: QQ, TT-77, AsAc, KdKh, KdKs, KdKc, ATs+, KTs+, QTs+, JTs, T9s, 98s, 87s, AQo-AJo, KQo
+
+[btn-call-vs-sb-3bet]
+name: BTN calls a SB 3-bet
+combos: 148
+quality: simplified
+source: https://www.pokerstrategy.com/strategy/bss/2256/
+range: TT-77, AdAh, AdAs, AhAs, AdAc, AhAc, KhKs, KhKc, KsKc, AQs-ATs, A5s-A2s, KTs+, QTs+, J9s+, T8s+, 97s+, 87s, 76s, AQo-AJo, KQo
+
+[btn-call-vs-bb-3bet]
+name: BTN calls a BB 3-bet
+combos: 148
+quality: simplified
+source: https://www.pokerstrategy.com/strategy/bss/2256/
+notes: The lesson prints the same lists for the SB's and the BB's 3-bet.
+range: TT-77, AdAh, AdAs, AhAs, AdAc, AhAc, KhKs, KhKc, KsKc, AQs-ATs, A5s-A2s, KTs+, QTs+, J9s+, T8s+, 97s+, 87s, 76s, AQo-AJo, KQo
+
+[sb-call-vs-bb-3bet]
+name: SB calls a BB 3-bet
+combos: 63
+quality: simplified
+source: https://www.pokerstrategy.com/strategy/bss/2257/
+range: AsAc, KdKh, KdKs, KdKc, QdQh, QdQs, QdQc, AQs-AJs, KJs+, QJs, JTs, T9s, 98s, AQo, KQo
