@@ -13,7 +13,7 @@ Live at https://davglan98.github.io/GTO-tool/ (rebuilt on every push to main).
 
 The solver compiled to WebAssembly, with a browser interface. The Library
 tab opens flops solved ahead of time at once (single-raised pots BTN vs BB,
-CO vs BB and BTN vs SB; 3-bet pots SB vs BTN and BB vs CO); pick a
+CO vs BB, BTN vs SB and SB vs BB; 3-bet pots SB vs BTN and BB vs CO); pick a
 turn card and that turn is solved in the browser in seconds. Or set up a
 custom spot: pick a board, set ranges (presets or paint a 13x13 grid), choose
 bet sizes, solve, then click through the strategy. The Trainer tab deals you hands against the solution and
@@ -124,7 +124,6 @@ solver instance (2 GB in all when the spot is split across helpers).
 4. Turn and flop solving, with performance work (done, with 16-bit storage.
    Suit isomorphism would save little: nothing on rainbow unpaired flops,
    about 1.3x on average, and only with ranges that name no single combos)
-5. Batch-solve a library of common spots (done: 20 flops in each of five
-   matchups, three single-raised pots and two 3-bet pots; next: more flops,
-   and BB vs SB, which now fits in about 700 MB)
+5. Batch-solve a library of common spots (done: 20 flops in each of six
+   matchups, four single-raised pots and two 3-bet pots; next: more flops)
 6. Trainer front end (web app with flop, turn and river solver, strategy browser and trainer)

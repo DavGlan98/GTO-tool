@@ -154,3 +154,32 @@ allin=yes
 target=0.5
 max_iterations=600
 boards=Ah7c2d, AsTs4d, AdKc5s, As4c3d, Ks7d2c, KdJs9d, KcQdJs, KsKd6c, Qs8d4c, QhTd6h, JcTh8d, Td9d3s, Th6c2s, 9h8c6d, 8h7h2s, 7d5c2h, 6s5s3d, 7h7d3s, Ks9s4s, 8c6c3c
+
+[bb-vs-sb-srp]
+title=SB open vs BB call · single-raised pot · 100bb
+# SB opens 3bb and the BB calls.
+pot=6
+stack=97
+oop=@sb-rfi
+ip=@bb-call-vs-sb
+max_raises=3
+# Flop: the SB, first to act, c-bets a third of the pot and the BB can raise;
+# checked to, the BB can bet a third and the SB can check-raise.
+flop_oop_bets=33
+flop_ip_bets=33
+flop_oop_raises=100
+flop_ip_raises=100
+flop_allin=no
+turn_oop_bets=66
+turn_ip_bets=66
+turn_oop_raises=
+turn_ip_raises=
+turn_allin=no
+oop_bets=75
+ip_bets=75
+oop_raises=
+ip_raises=
+allin=yes
+target=0.5
+max_iterations=600
+boards=Ah7c2d, AsTs4d, AdKc5s, As4c3d, Ks7d2c, KdJs9d, KcQdJs, KsKd6c, Qs8d4c, QhTd6h, JcTh8d, Td9d3s, Th6c2s, 9h8c6d, 8h7h2s, 7d5c2h, 6s5s3d, 7h7d3s, Ks9s4s, 8c6c3c
